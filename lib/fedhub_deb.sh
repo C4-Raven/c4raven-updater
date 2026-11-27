@@ -119,11 +119,87 @@ fh_deb_java_dep_ok() {
   return 0
 }
 
+# ---- MongoDB 8 and the kernel / CPU ------------------------------------------------
+# MongoDB 8.x refuses to start on Linux 6.19.0 through 7.0.13 ("MongoDB cannot
+# start: Linux kernel versions 6.19.0 through 7.0.13 have a known
+# incompatibility", SERVER-121912): those kernels break TCMalloc's use of
+# rseq. Ubuntu 26.04's kernels report 7.0.0-N in `uname -r` whatever upstream
+# release they carry, so they trip it too. Starting mongod with
+# GLIBC_TUNABLES=glibc.pthread.rseq=1 leaves rseq to glibc, and mongod starts
+# (TCMalloc falls back from its per-CPU caches; no difference for the hub's
+# small database). Confirmed on Ubuntu 26.04 with MongoDB 8.0.38, 2026-11-27.
+# Tests: FH_KERNEL_RELEASE, FH_VERSION_SIGNATURE and FH_CPUINFO stand in for
+# uname -r, /proc/version_signature and /proc/cpuinfo.
+FH_MONGOD_DROPIN_NAME=raven-kernel-rseq.conf
+
+# fh_kver_affected VERSION -- 0 if VERSION (7.0.0-15-generic, 7.0.14, ...) is
+# in 6.19.0..7.0.13.
+fh_kver_affected() {
+  local v=${1%%[-+~ ]*} maj min pat n
+  IFS=. read -r maj min pat _ <<< "$v"
+  case "$maj$min" in ''|*[!0-9]*) return 1 ;; esac
+  pat=${pat:-0}; pat=${pat%%[!0-9]*}; pat=${pat:-0}
+  n=$(( maj * 1000000 + min * 1000 + pat ))
+  [ "$n" -ge 6019000 ] && [ "$n" -le 7000013 ]
+}
+
+# fh_mongo_kernel_affected -- 0 if MongoDB 8's kernel check would stop
+# mongod here: by uname -r, or by the upstream release Ubuntu records in
+# /proc/version_signature.
+fh_mongo_kernel_affected() {
+  local rel sig
+  rel=${FH_KERNEL_RELEASE:-$(uname -r 2>/dev/null || true)}
+  fh_kver_affected "$rel" && return 0
+  sig=$(awk '{ print $NF }' "${FH_VERSION_SIGNATURE:-/proc/version_signature}" 2>/dev/null || true)
+  [ -n "$sig" ] && fh_kver_affected "$sig"
+}
+
+# fh_deb_mongo_kernel_dropin -- on an affected kernel, a systemd drop-in that
+# starts mongod with glibc owning rseq; mongod is restarted when the drop-in
+# is new and it is running. Nothing on other kernels.
+fh_deb_mongo_kernel_dropin() {
+  local d="$SYSTEMD_DIR/mongod.service.d"
+  fh_mongo_kernel_affected || return 0
+  if printf '%s\n' \
+      "# Written by c4raven-updater's install-fedhub.sh. MongoDB 8 refuses to start on" \
+      "# Linux 6.19.0-7.0.13 (and Ubuntu's 7.0.0-N kernels), SERVER-121912; letting" \
+      "# glibc own rseq lets it start. Remove once the kernel is 7.0.14+ upstream and" \
+      "# reports it in uname -r." \
+      "[Service]" \
+      "Environment=GLIBC_TUNABLES=glibc.pthread.rseq=1" \
+      | fh_install_file 644 "$FH_ROOT_OWNER" "$d/$FH_MONGOD_DROPIN_NAME"; then
+    fixed "mongod starts with GLIBC_TUNABLES=glibc.pthread.rseq=1 (this kernel trips MongoDB 8's 6.19-7.0.13 check)"
+    if [ "$HAS_SYSTEMD" = 1 ]; then
+      as_root systemctl daemon-reload
+      if unit_active mongod || as_root systemctl is-failed --quiet mongod 2>/dev/null; then
+        as_root systemctl reset-failed mongod 2>/dev/null || true
+        as_root systemctl restart mongod 2>/dev/null || true
+      fi
+    fi
+  else
+    ok "mongod drop-in for this kernel present"
+  fi
+}
+
+# fh_cpu_lacks_avx -- 0 if this is x86 and the CPU (as the OS sees it) has no
+# AVX, which MongoDB 5+ needs; it then dies at start with an illegal
+# instruction. Unknown (no /proc/cpuinfo, other arch) counts as fine.
+fh_cpu_lacks_avx() {
+  local f=${FH_CPUINFO:-/proc/cpuinfo}
+  [ "$(fh_deb_arch)" = amd64 ] || return 1
+  [ -r "$f" ] || return 1
+  grep -qE '^flags[[:space:]]*:' "$f" || return 1
+  ! grep -qw avx "$f"
+}
+
 # fh_deb_preflight [DEB] -- what would make the install fail halfway, before
 # anything is installed.
 fh_deb_preflight() {
   local deb=${1:-} abs
   command -v "$FEDHUB_MONGOD_BIN" >/dev/null 2>&1 || fh_deb_mongo_arch_ok
+  if fh_cpu_lacks_avx; then
+    die "this CPU has no AVX (as the operating system sees it), and MongoDB, which Federation Hub needs, will not start without it. $(fh_mongo_cpu_note) Change the VM's CPU type, reboot, and re-run."
+  fi
   [ -n "$deb" ] || return 0
   abs=$(readlink -f "$deb")
   [ "$(dpkg-deb -f "$abs" Version 2>/dev/null || true)" = "$(fh_deb_installed_version)" ] && return 0
@@ -154,6 +230,7 @@ fh_deb_prereqs() {
     pkg_install mongodb-org || die "installing mongodb-org failed (output above). $(fh_mongo_cpu_note)"
     fixed "installed MongoDB $ver"
   fi
+  fh_deb_mongo_kernel_dropin
   if [ "$HAS_SYSTEMD" = 1 ]; then
     if unit_active mongod; then
       # Running but not enabled (started by hand): it, and so the hub, which

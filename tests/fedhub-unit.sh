@@ -35,6 +35,8 @@ new_env() {
   export FEDHUB_MONGOD_BIN=fake-mongod FEDHUB_WAIT_SECS=4 FEDHUB_TTY=$T/no-tty
   export RAVEN_USER=$ME RAVEN_HOME=$T/raven RAVEN_ASSUME_SYSTEMD=1 NO_COLOR=1 RETRY_ATTEMPTS=1
   export OS_RELEASE=$T/os-release
+  printf 'flags\t\t: fpu sse2 avx avx2\n' > "$T/cpuinfo"
+  export FH_CPUINFO=$T/cpuinfo FH_KERNEL_RELEASE=6.8.0-50-generic FH_VERSION_SIGNATURE=$T/no-version-signature
   set_os ubuntu noble
   [ "$(command -v sudo)" = "$S/sudo" ] || { echo "sudo is not the stub; refusing to run"; exit 1; }
   make_raven
@@ -740,11 +742,53 @@ test_finish_install_wiring() {
   check "update.sh offline branch too" grep -q 'fedhub_section offline' "$REPO/update.sh"
 }
 
+test_mongo_kernel() {
+  load_libs
+  local v
+  for v in 6.19.0 6.19.3-arch1 7.0.0-15-generic 7.0.0 7.0.13; do
+    check "kernel $v trips MongoDB 8's check" fh_kver_affected "$v"
+  done
+  for v in 6.18.9 6.8.0-50-generic 7.0.14 7.1.0 5.15.0-100-generic garbage ""; do
+    check "kernel '$v' does not" bash -c '! fh_kver_affected "$1"' _ "$v"
+  done 2>/dev/null
+  # Ubuntu: uname -r says 7.0.0-N whatever upstream it carries.
+  FH_KERNEL_RELEASE=7.0.0-43-generic; printf 'Ubuntu 7.0.0-43.43-generic 7.0.14\n' > "$FH_VERSION_SIGNATURE"
+  check "Ubuntu 7.0.0-N counts as affected even when version_signature says 7.0.14" fh_mongo_kernel_affected
+  FH_KERNEL_RELEASE=6.8.0-50-generic; printf 'Ubuntu 6.8.0-50.51-generic 6.8.12\n' > "$FH_VERSION_SIGNATURE"
+  check "24.04's 6.8 kernel is not affected" bash -c '! fh_mongo_kernel_affected'
+}
+
+test_deb_kernel_dropin() {
+  export FH_KERNEL_RELEASE=7.0.0-15-generic
+  deb_install; expect_rc 0 "deb install on a 7.0.0 kernel"
+  local d=$SYSTEMD_DIR/mongod.service.d/raven-kernel-rseq.conf
+  check "mongod drop-in written" grep -qx 'Environment=GLIBC_TUNABLES=glibc.pthread.rseq=1' "$d"
+  check "  ... and said so" grep -q 'glibc.pthread.rseq=1' <<< "$OUT"
+  run_fh --host fh.example.test; expect_rc 0 "re-run"
+  check "re-run leaves the drop-in alone" grep -q 'mongod drop-in for this kernel present' <<< "$OUT"
+}
+
+test_deb_no_dropin_old_kernel() {
+  deb_install; expect_rc 0 "deb install on a 6.8 kernel"
+  check "no mongod drop-in on an unaffected kernel" test ! -e "$SYSTEMD_DIR/mongod.service.d/raven-kernel-rseq.conf"
+}
+
+test_no_avx() {
+  printf 'flags\t\t: fpu sse2 sse4_2\n' > "$FH_CPUINFO"
+  deb_install; expect_rc 1 "no AVX: refused"
+  check "  ... saying why" grep -q 'no AVX' <<< "$OUT"
+  check "  ... before installing anything" bash -c '! grep -q mongodb-org "$1/apt" 2>/dev/null' _ "$L"
+}
+
 t skip                test_skip
 t discovery           test_discovery
 t prompt              test_prompt
 t mode                test_mode
 t mongo_repo          test_mongo_repo
+t mongo_kernel        test_mongo_kernel
+t deb_kernel_dropin   test_deb_kernel_dropin
+t deb_old_kernel      test_deb_no_dropin_old_kernel
+t no_avx              test_no_avx
 t deb_e2e             test_deb_e2e
 t check_not_installed test_check_not_installed
 t port_timeout        test_port_timeout
