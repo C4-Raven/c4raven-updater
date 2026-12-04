@@ -5,7 +5,7 @@
 #
 # Federation Hub is licensed: download it from tak.gov first, as either
 #   takserver-fed-hub_<ver>_all.deb          (Debian / Ubuntu)
-#   takserver-fed-hub-docker-<ver>.zip       (Docker; Debian / Ubuntu / RHEL / Rocky 9)
+#   takserver-fed-hub-docker-<ver>.zip       (Docker or Podman; Debian / Ubuntu / RHEL / Rocky 9)
 # Without --artifact it is looked for in ~/Downloads (three levels deep).
 #
 #   --artifact PATH  the .deb or Docker .zip (--deb is the same)
@@ -30,7 +30,8 @@
 #
 # Environment: RAVEN_FEDHUB_ARTIFACT (or RAVEN_FEDHUB_DEB), RAVEN_DOMAIN (host),
 # RAVEN_USER (raven), RAVEN_HOME (/crw/raven, or /opt/raven), RAVEN_DATA_DIR ($RAVEN_HOME/data),
-# RAVEN_VENV. Skip (do nothing, exit 2): RAVEN_FEDHUB_SKIP=1, or
+# RAVEN_VENV, RAVEN_FEDHUB_ENGINE (docker or podman; default: the one that is here),
+# RAVEN_FEDHUB_NEW_DATABASE=1 (the CPU lost AVX: leave the old database, start an empty one). Skip (do nothing, exit 2): RAVEN_FEDHUB_SKIP=1, or
 # RAVEN_FEDHUB_ARTIFACT / RAVEN_FEDHUB_DEB set to an empty value.
 #
 # Exit: 0 installed and connected (or already was), 2 skipped (declined,
@@ -153,6 +154,9 @@ fh_check() {
   local problems
   fh_detect
   fh_unit_note
+  if [ -n "$FH_MODE" ] && MODE=$FH_MODE && fh_mongo44_blocked; then
+    echo "Note: Federation Hub's database ($(fh_old_db_dir)) needs a CPU with AVX, and this one has none. Set the VM's CPU type to \"host\", or run RAVEN_FEDHUB_NEW_DATABASE=1 $FH_SELF to start with an empty database."
+  fi
   if [ "$FH_INSTALLED" != 1 ]; then
     if [ -n "$FH_MODE" ]; then
       echo "Federation Hub: not installed (a $FH_MODE install is incomplete; run $FH_SELF to finish it)"
@@ -264,9 +268,11 @@ fh_main() {
     if [ -n "$FH_MODE" ] && [ "$FH_MODE" != "$MODE" ] && [ "$FH_RESUMABLE" = 1 ]; then
       die "Federation Hub is already installed here as the $FH_MODE release; refusing to add the $MODE one as well (both use ports 9100-9102). Remove the old one first."
     fi
+    fh_mongo44_guard
     answers_set RAVEN_FEDHUB_DECLINED 0
   else
     MODE=$FH_MODE
+    fh_mongo44_guard
     echo "Finishing the existing $MODE install of Federation Hub."
   fi
 

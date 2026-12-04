@@ -10,6 +10,9 @@
 # install-fedhub.sh; `A && B || die` is the intended idiom throughout.
 # shellcheck disable=SC2034,SC2015
 
+# shellcheck source=lib/fedhub_engine.sh
+. "$(dirname "${BASH_SOURCE[0]}")/fedhub_engine.sh"
+
 # ---- settings -------------------------------------------------------------------
 FEDHUB_ROOT="${FEDHUB_ROOT:-/opt/tak/federation-hub}"            # the .deb's home
 FEDHUB_TAK_USER="${FEDHUB_TAK_USER:-tak}"                         # the .deb's service user
@@ -25,7 +28,7 @@ KEYRING_DIR="${KEYRING_DIR:-/usr/share/keyrings}"
 YUM_REPOS_DIR="${YUM_REPOS_DIR:-/etc/yum.repos.d}"
 OS_RELEASE="${OS_RELEASE:-/etc/os-release}"
 FEDHUB_TTY="${FEDHUB_TTY:-/dev/tty}"
-FEDHUB_WAIT_SECS="${FEDHUB_WAIT_SECS:-120}"
+FEDHUB_WAIT_SECS="${FEDHUB_WAIT_SECS:-300}"   # a small VM took 160s for the hub's four Java processes
 FEDHUB_CA_NAME="${FEDHUB_CA_NAME:-C4Raven-FedHub-CA}"
 FEDHUB_ADMIN_CN=fedhub-admin
 FEDHUB_FEDERATE_CN=raven-federate
@@ -364,7 +367,7 @@ fh_cert_sh() {
   if [ "$MODE" = deb ]; then
     as_user_sh "$FEDHUB_TAK_USER" "cd $(fh_q "$FH_CERTS") && $pre && $1" </dev/null
   else
-    as_root docker exec "$FH_CONTAINER" bash -c "cd $FH_CONTAINER_HOME/certs && $pre && $1" </dev/null
+    fh_ctr exec "$FH_CONTAINER" bash -c "cd $FH_CONTAINER_HOME/certs && $pre && $1" </dev/null
   fi
 }
 
@@ -908,6 +911,20 @@ PY
   [ "$out" = written ]
 }
 
+# fh_label_logs -- with SELinux enforcing, systemd may not open a service's
+# StandardOutput=append: file under /opt or /crw (status 209/STDOUT) unless the
+# folder is labelled as logs.
+fh_label_logs() {
+  local d="$DATA_DIR/logs"
+  command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled || return 0
+  as_root install -d -o "$APP_USER" -g "$(id -gn "$APP_USER")" "$d"
+  case "$(as_root stat -c %C "$d" 2>/dev/null)" in *:var_log_t:*) return 0 ;; esac
+  if command -v semanage >/dev/null 2>&1; then
+    as_root semanage fcontext -a -t var_log_t "$d(/.*)?" 2>/dev/null || as_root semanage fcontext -m -t var_log_t "$d(/.*)?" || true
+  fi
+  as_root chcon -R -t var_log_t "$d" && fixed "labelled $d as logs for SELinux" || warn "could not label $d for SELinux; fedhub_bridge may not start"
+}
+
 # fh_wire_raven -- copy the hub's client certificates (and the admin console's
 # .p12 with its password) where the app user can read them, point config.yml
 # and the secrets file at them, make sure the fedhub_bridge service exists,
@@ -973,6 +990,7 @@ fh_wire_raven() {
     warn "no secrets file at ${SECRETS_FILE:-<unset>}; the Raven units expect one (finish-install.sh writes it)"
   fi
 
+  fh_label_logs
   # Raven's federation bridge (console script fedhub_bridge) runs as its own
   # unit, which install.sh never writes. Same shape as finish-install.sh's.
   # "-": a missing secrets file is not fatal to the unit (config.yml has the
@@ -1060,6 +1078,8 @@ fh_firewall() {
       ok "firewalld already allows 9100-9102/tcp"
     elif as_root firewall-cmd --permanent --add-port=9100-9102/tcp >/dev/null && as_root firewall-cmd --reload >/dev/null; then
       fixed "firewalld: opened 9100-9102/tcp"
+      # The reload can drop podman's own forwarding rules: put them back.
+      if [ "${MODE:-}" = docker ] && [ "$FH_ENGINE" = podman ]; then as_root podman network reload --all >/dev/null 2>&1 || true; fi
     else
       warn "firewalld: opening 9100-9102/tcp failed; sudo firewall-cmd --permanent --add-port=9100-9102/tcp && sudo firewall-cmd --reload"
     fi

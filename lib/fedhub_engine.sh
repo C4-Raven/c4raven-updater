@@ -1,0 +1,351 @@
+# Containers for Federation Hub: which engine (Docker or Podman), how to build
+# and fetch images with it, how its containers come back after a reboot, and
+# MongoDB 4.4 in a container for CPUs without AVX.
+# Sourced by lib/fedhub.sh, so it is there wherever the hub's helpers are.
+# shellcheck shell=bash
+# shellcheck disable=SC2034,SC2015  # FH_* state is shared with fedhub*.sh; A && B || die is intended
+
+# ---- MongoDB 4.4 (no AVX) ----------------------------------------------------------
+# MongoDB 5+ for x86 is built for CPUs with AVX and dies at start without it
+# (SERVER-54407); a container doesn't change the CPU. MongoDB 4.4's x86 build
+# does not use AVX, and the hub's MongoDB driver (5.5.2 in 5.8) accepts 4.2 and
+# newer. Checked 2026-12-04 under QEMU's kvm64, qemu64 and Nehalem CPUs: mongo:4.4
+# (4.4.30) runs there, mongo:6.0 stops with an illegal instruction, and the
+# hub's own database class connects to 4.4 and does what the hub does.
+# 4.4 no longer gets fixes, so it is only reachable from this machine (or the
+# hub's own container network) and always asks for a password.
+FEDHUB_MONGO44_IMAGE="${FEDHUB_MONGO44_IMAGE:-docker.io/library/mongo:4.4}"
+FEDHUB_MONGO44_BASE="${FEDHUB_MONGO44_BASE:-/var/lib/fedhub-mongodb44}"  # db/ and credentials
+FEDHUB_MONGO44_PORT="${FEDHUB_MONGO44_PORT:-27117}"   # on 127.0.0.1, for the .deb hub; never clashes with a mongod on 27017
+FEDHUB_MONGO44_UNIT=fedhub-mongodb                     # container and systemd unit of the .deb hub
+FEDHUB_MONGO_DATA="${FEDHUB_MONGO_DATA:-/var/lib/mongodb}"  # the distribution packages' mongod
+
+# fh_mongo44_wanted -- 0 if this hub's database is (to be) MongoDB 4.4: it
+# already is, whatever CPU the machine has now (the data only opens with 4.4),
+# or the CPU has no AVX and no MongoDB is running for the .deb hub to use.
+fh_mongo44_wanted() {
+  as_root test -e "$FEDHUB_MONGO44_BASE/db/WiredTiger" && return 0
+  fh_cpu_lacks_avx || return 1
+  [ "${MODE:-}" = deb ] && unit_active mongod && return 1
+  return 0
+}
+
+# fh_old_db_dir -- the folder of the hub's normal database: the release's
+# container's, or the packaged mongod's.
+fh_old_db_dir() {
+  local d=""
+  if [ "${MODE:-}" = docker ]; then printf '%s' "$FEDHUB_DOCKER_DB_DIR"; return 0; fi
+  d=$(as_root sed -nE 's/^[[:space:]]+dbPath:[[:space:]]*["'\'']?([^"'\''[:space:]]+).*/\1/p' "$MONGOD_CONF" 2>/dev/null | head -n 1 || true)
+  printf '%s' "${d:-$FEDHUB_MONGO_DATA}"
+}
+
+# fh_mongo44_blocked -- 0 if the hub would need MongoDB 4.4 here but already
+# has a database from a newer MongoDB: the machine lost AVX, and only the admin
+# can say whether to give it back or to start again with an empty database
+# (RAVEN_FEDHUB_NEW_DATABASE=1).
+fh_mongo44_blocked() {
+  [ "${RAVEN_FEDHUB_NEW_DATABASE:-0}" = 1 ] && return 1
+  as_root test -e "$FEDHUB_MONGO44_BASE/db/WiredTiger" && return 1
+  fh_mongo44_wanted && as_root test -e "$(fh_old_db_dir)/WiredTiger"
+}
+
+# fh_mongo44_guard -- stop before anything is changed.
+fh_mongo44_guard() {
+  fh_mongo44_blocked || return 0
+  die "Federation Hub's database in $(fh_old_db_dir) was made by MongoDB 5 or newer, which needs a CPU with AVX, and this CPU has none (as the operating system sees it). Nothing was changed. Set the VM's CPU type to \"host\" (or any type that passes AVX through), start the VM again, and re-run. Or, to leave that database where it is and start with a new, empty one (MongoDB 4.4), run: RAVEN_FEDHUB_NEW_DATABASE=1 $FH_SELF"
+}
+
+# fh_mongo44_notice OLD_DATA_DIR -- say plainly what is being used and why.
+fh_mongo44_notice() {
+  if as_root test -e "$FEDHUB_MONGO44_BASE/db/WiredTiger"; then
+    ok "database: MongoDB 4.4 in a container ($FEDHUB_MONGO44_BASE)"
+    fh_cpu_lacks_avx || ok "this CPU has AVX now; the hub keeps its MongoDB 4.4 database (docs/details.md says how to move to a current MongoDB)"
+    return 0
+  fi
+  warn "this CPU has no AVX (as the operating system sees it), so current MongoDB can't run here. Using MongoDB 4.4 in a container instead. It works with Federation Hub but no longer gets security fixes, so it only accepts connections from this machine, with a password. To use a current MongoDB, set the VM's CPU type to \"host\" before installing."
+  if as_root test -e "$1/WiredTiger"; then
+    warn "$1 holds a database from a newer MongoDB, which 4.4 can't open. It is left untouched and the hub starts with an empty one (the hub only keeps the last few days of mission updates there; certificates, partners and policies are elsewhere)."
+  fi
+}
+
+# fh_mongo44_run CONTAINER NETWORK_ARGS... -- MONGOD_ARGS... : the container,
+# created if missing. --auth from the first start.
+fh_mongo44_run() {
+  local name=$1 net=(); shift
+  while [ "$#" -gt 0 ] && [ "$1" != -- ]; do net+=("$1"); shift; done
+  shift
+  if fh_docker_exists container "$name"; then
+    if fh_docker_running "$name"; then ok "container $name running"
+    else fh_ctr start "$name" >/dev/null && fixed "started $name"; FH_CHANGED=1; fi
+    return 0
+  fi
+  fh_ctr_image "$FEDHUB_MONGO44_IMAGE" || die "could not get the MongoDB 4.4 image $FEDHUB_MONGO44_IMAGE (output above)."
+  as_root mkdir -p "$FEDHUB_MONGO44_BASE/db"
+  fh_ctr run -d --restart unless-stopped --label c4raven.mongo=4.4 \
+    -v "$FEDHUB_MONGO44_BASE/db:/data/db:z" "${net[@]}" \
+    --name "$name" "$FEDHUB_MONGO44_IMAGE" mongod --auth --quiet "$@" >/dev/null \
+    || die "starting $name failed (output above)."
+  FH_CHANGED=1
+  fixed "started MongoDB 4.4 ($name, data in $FEDHUB_MONGO44_BASE/db)"
+}
+
+# fh_mongo44_user CONTAINER PORT -- the database user from the broker config
+# exists and logs in. The first user can be created from inside the container
+# without logging in; after that MongoDB refuses, and only the login counts.
+# The script with the password goes in on stdin, never on a command line.
+# 0 = logged in, 2 = refused, 4 = no password in the config, 3 = no answer.
+fh_mongo44_login() {
+  as_root python3 -I - "$FH_BROKER_YML" "$FH_ENGINE" "$1" "$2" <<'PY'
+import json, re, subprocess, sys
+yml, engine, name, port = sys.argv[1:5]
+
+def get(key):
+    for line in open(yml):
+        m = re.match(key + r":(.*)$", line.rstrip("\r\n"))
+        if m:
+            v = m.group(1).strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                v = v[1:-1]
+            return v
+    return ""
+
+user, pw = get("dbUsername") or "martiuser", get("dbPassword")
+if not pw:
+    sys.exit(4)
+js = ("var u = %s, p = %s, a = db.getSiblingDB('admin'), r = 2;\n"
+      "try { a.createUser({user: u, pwd: p, roles: [{role: 'root', db: 'admin'}]}); } catch (e) {}\n"
+      "try { if (a.auth(u, p)) r = 0; } catch (e) {}\n"
+      "quit(r);\n") % (json.dumps(user), json.dumps(pw))
+try:
+    r = subprocess.run([engine, "exec", "-i", name, "mongo", "--quiet", "--norc", "--port", port, "admin"],
+                       input=js.encode(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+except (OSError, subprocess.TimeoutExpired):
+    sys.exit(3)
+sys.exit(r.returncode if r.returncode in (0, 2) else 3)
+PY
+}
+fh_mongo44_user() {
+  local i rc
+  for ((i = 0; ; i += 2)); do
+    rc=0; fh_mongo44_login "$@" || rc=$?
+    case "$rc" in 0|2|4) break ;; esac
+    [ "$i" -lt "$FEDHUB_MONGO_WAIT_SECS" ] || break
+    sleep 2
+  done
+  case "$rc" in
+    0) ok "MongoDB 4.4: the hub's database user logs in" ;;
+    2) die "the database in $FEDHUB_MONGO44_BASE/db refuses the user in $FH_BROKER_YML. Set dbUsername/dbPassword there to the ones it was created with (a copy is in $FEDHUB_MONGO44_BASE/credentials), or move $FEDHUB_MONGO44_BASE aside and remove the container ($FH_ENGINE rm -f $1) to start with an empty one, then re-run." ;;
+    4) die "$FH_BROKER_YML has no dbPassword." ;;
+    *) fh_ctr logs --tail 30 "$1" || true
+       die "MongoDB 4.4 is not answering in the container $1 (log above)." ;;
+  esac
+}
+
+# ---- the engine ----------------------------------------------------------------------
+# FH_ENGINE is docker or podman (empty: none chosen yet). Both run as root, so
+# their containers share the host's folders and ports the same way.
+# RAVEN_FEDHUB_ENGINE=docker|podman chooses one.
+FH_ENGINE=""
+FH_IMG=""    # prefix of locally built images: podman names them localhost/...
+FH_PODMAN_HELPERS="${FH_PODMAN_HELPERS:-/usr/libexec/podman /usr/lib/podman /usr/local/libexec/podman}"
+
+# podman leaves a monitor process behind for every container it starts, which
+# would keep the updater's lock (descriptor 9) and the terminal open with it:
+# every later run would say "already running". Don't hand them over.
+fh_ctr() {
+  (
+    exec 9>&-
+    [ -z "$FH_TTY_FD" ] || exec {FH_TTY_FD}<&-
+    as_root "${FH_ENGINE:-docker}" "$@"
+  )
+}
+fh_engine_use() {
+  FH_ENGINE=$1
+  if [ "$1" = podman ]; then FH_IMG=localhost/; else FH_IMG=""; fi
+}
+
+# `docker` that is really podman (RHEL's podman-docker).
+fh_docker_is_podman() { grep -qi podman <<< "$(docker --version 2>/dev/null || true)"; }
+
+# Docker from the snap store: /snap/bin/docker, or the snap installed at all
+# (its daemon would own /var/run/docker.sock even beside docker.io). It is
+# confined to folders under /home, so it can't mount the hub's.
+fh_docker_is_snap() {
+  local p
+  p=$(command -v docker 2>/dev/null || true)
+  case "$p" in /snap/*) return 0 ;; esac
+  command -v snap >/dev/null 2>&1 && snap list docker >/dev/null 2>&1
+}
+fh_have_docker() { command -v docker >/dev/null 2>&1 && ! fh_docker_is_podman && ! fh_docker_is_snap; }
+
+# Container names are looked up by the hub (hub-db), which podman does from
+# version 4 on (netavark and aardvark-dns). The .deb hub's database uses the
+# host's network and needs no names.
+fh_have_podman() {
+  local v
+  command -v podman >/dev/null 2>&1 || return 1
+  [ "${MODE:-}" = deb ] && return 0
+  v=$(podman --version 2>/dev/null | sed -n 's/.*version \([0-9][0-9]*\).*/\1/p' | head -n 1)
+  [ "${v:-0}" -ge 4 ]
+}
+
+fh_engine_has_hub() {
+  local names
+  names=$(as_root "$1" ps -a --format '{{.Names}}' 2>/dev/null || true)
+  grep -qE "^(fedhub(-db)?-[0-9]|$FEDHUB_MONGO44_UNIT\$)" <<< "$names"
+}
+
+# fh_engine_detect -- the engine to use out of those installed: the one that
+# already has the hub's containers, else a running Docker, else podman, else a
+# stopped Docker. Changes nothing. 1 = none installed.
+fh_engine_detect() {
+  local d=0 p=0
+  [ -n "$FH_ENGINE" ] && return 0
+  case "${RAVEN_FEDHUB_ENGINE:-}" in
+    docker|podman) command -v "$RAVEN_FEDHUB_ENGINE" >/dev/null 2>&1 || return 1
+                   fh_engine_use "$RAVEN_FEDHUB_ENGINE"; return 0 ;;
+  esac
+  fh_have_docker && d=1
+  fh_have_podman && p=1
+  if [ "$d$p" = 11 ]; then
+    if fh_engine_has_hub docker; then p=0
+    elif fh_engine_has_hub podman; then d=0
+    elif as_root docker info >/dev/null 2>&1; then p=0
+    else d=0; fi
+  fi
+  if [ "$d" = 1 ]; then fh_engine_use docker
+  elif [ "$p" = 1 ]; then fh_engine_use podman
+  else return 1; fi
+}
+
+# fh_engine -- an engine that works: what is installed, else podman on
+# RHEL/Rocky (it comes with the distribution; nothing is replaced), where
+# Docker is the unusable snap, and for the .deb hub's database; else docker.io.
+fh_engine() {
+  log "Container engine"
+  if fh_engine_detect; then
+    ok "$FH_ENGINE present ($("$FH_ENGINE" --version 2>/dev/null | head -n 1))"
+  elif [ "$DISTRO_FAMILY" = rhel ]; then
+    pkg_install podman || die "installing podman failed (output above)."
+    fh_engine_use podman; fixed "installed podman"
+  elif { [ "${MODE:-}" = deb ] || fh_docker_is_snap; } && pkg_install podman && fh_have_podman; then
+    fh_engine_use podman; fixed "installed podman"
+  elif fh_docker_is_snap; then
+    die "Docker here is the snap package (snap list docker), which is confined to folders under /home and can't mount the hub's, and this system's podman is missing or older than version 4. Remove the snap (sudo snap remove docker -- this deletes its own containers and images) and re-run; the installer then installs the distribution's docker.io."
+  else
+    pkg_install docker.io || die "installing docker.io failed (output above)."
+    # BuildKit's builder, where the distro has it; the legacy builder works too.
+    pkg_install docker-buildx >/dev/null 2>&1 || true
+    fh_engine_use docker; fixed "installed docker.io"
+  fi
+  if [ "$FH_ENGINE" = podman ]; then
+    [ "${MODE:-}" = deb ] || fh_podman_dns
+  elif [ "$HAS_SYSTEMD" = 1 ]; then
+    unit_active docker || { as_root systemctl enable --now docker && fixed "started docker"; } || die "docker would not start: sudo journalctl -u docker -n 50"
+  fi
+  fh_ctr info >/dev/null 2>&1 || die "$FH_ENGINE is not answering (sudo $FH_ENGINE info)."
+}
+
+# aardvark-dns answers container names on podman networks; a minimal install
+# (no recommended packages) can lack it.
+fh_podman_dns() {
+  local d
+  for d in $FH_PODMAN_HELPERS; do [ -x "$d/aardvark-dns" ] && return 0; done
+  pkg_install aardvark-dns && fixed "installed aardvark-dns (container names for podman)" \
+    || warn "aardvark-dns is not installed, so the hub may not find its database by name (hub-db)"
+}
+
+# ---- images --------------------------------------------------------------------------
+# RAVEN_FEDHUB_IMAGES is a folder of saved images (the offline bundle's):
+# docker.io/library/mongo:4.4 is docker.io_library_mongo_4.4.tar there.
+fh_image_file() { printf '%s/%s.tar' "${RAVEN_FEDHUB_IMAGES:-}" "$(tr '/:' '__' <<< "$1")"; }
+
+# fh_ctr_image REF -- REF (fully qualified) is here: present, loaded, or pulled.
+fh_ctr_image() {
+  local f
+  fh_docker_exists image "$1" && return 0
+  f=$(fh_image_file "$1")
+  if [ -n "${RAVEN_FEDHUB_IMAGES:-}" ] && [ -f "$f" ]; then
+    fh_ctr load -i "$f" >/dev/null && fixed "loaded the image $1"
+  elif [ "${RAVEN_OFFLINE_INSTALL:-0}" = 1 ]; then
+    echo "the image $1 is not in the offline bundle (${f##*/})" >&2
+    return 1
+  else
+    retry fh_ctr pull "$1" >/dev/null && fixed "downloaded the image $1"
+  fi
+}
+
+# fh_dockerfile_adapt [offline]  (Dockerfile on stdin) -- base images with
+# their full docker.io/... names: podman refuses, or asks about, short ones
+# (FROM mongo:6.0). "offline" also drops RUN steps that install packages:
+# the release's only add editors and network tools the hub doesn't use.
+fh_dockerfile_adapt() {
+  awk -v offline="${1:-}" '
+    function full(r,   h) {
+      if (r == "scratch" || r ~ /\$/ || (r in stage)) return r
+      if (index(r, "/") == 0) return "docker.io/library/" r
+      h = substr(r, 1, index(r, "/") - 1)
+      return (h ~ /[.:]/ || h == "localhost") ? r : "docker.io/" r
+    }
+    function emit(s,   n, w, i) {
+      if (toupper(s) ~ /^[ \t]*FROM[ \t]/) {
+        n = split(s, w, /[ \t]+/); i = (w[1] == "") ? 3 : 2
+        while (w[i] ~ /^--/) i++
+        w[i] = full(w[i])
+        if (toupper(w[i + 1]) == "AS") stage[w[i + 2]] = 1
+        s = "FROM"
+        for (i = (w[1] == "") ? 3 : 2; i <= n; i++) if (w[i] != "") s = s " " w[i]
+      } else if (offline != "" && toupper(s) ~ /^[ \t]*RUN[ \t]/ && s ~ /(apt|apt-get|dnf|yum|microdnf|apk) /) return
+      print s
+    }
+    { sub(/\r$/, ""); buf = buf $0 }
+    /\\$/ { buf = buf "\n"; next }
+    { emit(buf); buf = "" }
+    END { if (buf != "") emit(buf) }'
+}
+
+# fh_ctr_build TAG DOCKERFILE CONTEXT
+fh_ctr_build() {
+  local tag=$1 file=$2 dir=$3 ref
+  if [ "$FH_ENGINE" = podman ]; then
+    as_root cat "$file" | fh_dockerfile_adapt "${RAVEN_FEDHUB_IMAGES:+offline}" | fh_install_file 644 "$FH_ROOT_OWNER" "$file.podman" || true
+    file="$file.podman"
+    if [ -n "${RAVEN_FEDHUB_IMAGES:-}" ]; then
+      while read -r ref; do
+        fh_ctr_image "$ref" || die "building $tag needs the image $ref, which this offline bundle doesn't have (a newer Federation Hub release?). Use a bundle built for this release."
+      done < <(as_root cat "$file" | awk '$1 == "FROM" && $2 ~ /^docker\.io\// { print $2 }')
+    fi
+  fi
+  retry fh_ctr build -t "$tag" -f "$file" "$dir"
+}
+
+# ---- starting again after a reboot -------------------------------------------------------
+# fh_ctr_boot UNIT DESCRIPTION CONTAINER... -- Docker's daemon restarts
+# containers (--restart unless-stopped); podman has no daemon, so a unit
+# starts them at boot, in this order. (Not a quadlet: podman 3 and 4.3, on
+# Ubuntu 22.04 and Debian 12, have none.) Also written for Docker when another
+# unit waits for this one (the .deb hub's database).
+fh_ctr_boot() {
+  local unit=$1 desc=$2 c start="" stop="" bin dep="network-online.target" req=""; shift 2
+  [ "$FH_ENGINE" = podman ] && dep="$dep firewalld.service"
+  [ "$FH_ENGINE" = docker ] && { dep="$dep docker.service"; req="Requires=docker.service"; }
+  if [ "$HAS_SYSTEMD" != 1 ]; then
+    warn "no systemd: start the containers yourself after a reboot ($FH_ENGINE start $*)"
+    return 0
+  fi
+  bin=$(command -v "$FH_ENGINE")
+  for c in "$@"; do
+    start="${start}ExecStart=$bin start $c"$'\n'
+    stop="ExecStop=-$bin stop -t 30 $c"$'\n'"$stop"
+  done
+  if printf '%s\n' "[Unit]" "Description=$desc" "Wants=network-online.target" "After=$dep" ${req:+"$req"} "" \
+      "[Service]" "Type=oneshot" "RemainAfterExit=yes" "TimeoutStartSec=300" "$start$stop" \
+      "[Install]" "WantedBy=multi-user.target" \
+      | fh_install_file 644 "$FH_ROOT_OWNER" "$SYSTEMD_DIR/$unit.service"; then
+    as_root systemctl daemon-reload
+    fixed "wrote $unit.service (starts the containers at boot)"
+  fi
+  systemctl is-enabled --quiet "$unit" 2>/dev/null && unit_active "$unit" && return 0
+  as_root systemctl enable --now "$unit" >/dev/null 2>&1 && fixed "enabled $unit.service" \
+    || warn "could not enable $unit.service; the containers won't start at boot (sudo systemctl enable --now $unit)"
+}

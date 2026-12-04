@@ -1,12 +1,11 @@
 # Federation Hub from TAK.gov's Docker release zip (Debian/Ubuntu and
-# RHEL/Rocky 9), following its docs/README_fedhub_docker.md: unpack it to
+# RHEL/Rocky 9), run with Docker or Podman (lib/fedhub_engine.sh), following
+# its docs/README_fedhub_docker.md: unpack it to
 # /opt/fedhub-docker/<ver>, a network, two images, a MongoDB container and the
 # hub container, certificates made inside the container.
 # Sourced by install-fedhub.sh after lib/common.sh and lib/fedhub.sh.
 # shellcheck shell=bash
 # shellcheck disable=SC2034,SC2015  # FH_* state is shared with fedhub.sh; A && B || die is intended
-
-FH_DOCKER_RHEL_REPO="${FH_DOCKER_RHEL_REPO:-https://download.docker.com/linux/rhel/docker-ce.repo}"
 
 # Newest release already unpacked under FEDHUB_DOCKER_BASE, empty if none.
 fh_docker_unpacked_version() {
@@ -15,54 +14,6 @@ fh_docker_unpacked_version() {
     [ -f "$d" ] || continue
     d=${d%/tak/version.txt}; printf '%s\n' "${d##*/}"
   done | sort -V | tail -n 1
-}
-
-fh_docker_is_podman() { grep -qi podman <<< "$(docker --version 2>/dev/null || true)"; }
-
-# Docker from the snap store: /snap/bin/docker, or the snap installed at all
-# (its daemon would own /var/run/docker.sock even beside docker.io).
-fh_docker_is_snap() {
-  local p
-  p=$(command -v docker 2>/dev/null || true)
-  case "$p" in /snap/*) return 0 ;; esac
-  command -v snap >/dev/null 2>&1 && snap list docker >/dev/null 2>&1
-}
-
-# Docker engine. On RHEL/Rocky 9 this is docker-ce from Docker's own repo
-# rather than podman-docker: the release's README relies on a daemon
-# (`--restart unless-stopped` surviving a reboot needs one; podman only
-# restarts `always` containers, and only with podman-restart.service), and
-# docker-ce behaves the same as Debian's docker.io for build, network
-# aliases, exec and restart, so one code path covers both. --allowerasing
-# lets it replace RHEL's runc/containerd-compatible podman bits if present.
-fh_docker_engine() {
-  log "Docker"
-  if fh_docker_is_snap; then
-    die "Docker here is the snap package (snap list docker). Snap's Docker is confined to folders under /home, so it can't mount $FEDHUB_DOCKER_BASE or $FEDHUB_DOCKER_DB_DIR as this install needs. Remove it (sudo snap remove docker -- this deletes the snap's own containers and images) and re-run; the installer then installs the distribution's docker.io."
-  fi
-  if command -v docker >/dev/null 2>&1; then
-    if fh_docker_is_podman; then
-      die "'docker' here is podman's emulation (podman-docker). This installer needs the Docker engine: remove podman-docker (sudo dnf remove podman-docker) and re-run, which installs docker-ce."
-    fi
-    ok "docker present ($(docker --version 2>/dev/null | head -n 1))"
-  elif [ "$DISTRO_FAMILY" = rhel ]; then
-    retry as_root dnf install -y -q dnf-plugins-core || die "could not install dnf-plugins-core"
-    if ! as_root test -f "$YUM_REPOS_DIR/docker-ce.repo"; then
-      retry as_root dnf config-manager --add-repo "$FH_DOCKER_RHEL_REPO" || die "could not add Docker's repository ($FH_DOCKER_RHEL_REPO)"
-    fi
-    retry as_root dnf install -y -q --allowerasing docker-ce docker-ce-cli containerd.io docker-buildx-plugin \
-      || die "installing docker-ce failed (output above)."
-    fixed "installed docker-ce"
-  else
-    pkg_install docker.io || die "installing docker.io failed (output above)."
-    # BuildKit's builder, where the distro has it; the legacy builder works too.
-    pkg_install docker-buildx >/dev/null 2>&1 || true
-    fixed "installed docker.io"
-  fi
-  if [ "$HAS_SYSTEMD" = 1 ]; then
-    unit_active docker || { as_root systemctl enable --now docker && fixed "started docker"; } || die "docker would not start: sudo journalctl -u docker -n 50"
-  fi
-  as_root docker info >/dev/null 2>&1 || die "the Docker daemon is not answering (sudo docker info)."
 }
 
 # fh_docker_zip_version ZIP -- the release version in ZIP's tak/version.txt.
@@ -79,7 +30,7 @@ fh_docker_zip_version() {
 # running or not), one per line.
 fh_docker_container_versions() {
   local names
-  names=$(as_root docker ps -a --format '{{.Names}}' 2>/dev/null || true)
+  names=$(fh_ctr ps -a --format '{{.Names}}' 2>/dev/null || true)
   sed -nE 's/^fedhub(-db)?-([0-9][A-Za-z0-9._-]*)$/\2/p' <<< "$names" | sort -u | grep -vxF -- "$1" || true
 }
 
@@ -102,7 +53,7 @@ fh_docker_preflight() {
   others=$(fh_docker_container_versions "$ver")
   [ -z "$others" ] && return 0
   for v in $others; do rm="$rm fedhub-$v fedhub-db-$v"; done
-  die "Federation Hub ${others//$'\n'/, } already has containers here, and this is release $ver. Running both would start a second MongoDB on the same database folder ($FEDHUB_DOCKER_DB_DIR) and clash on ports 9100-9102, so nothing was changed. To upgrade: remove the old containers with  sudo docker rm -f$rm  (the database in $FEDHUB_DOCKER_DB_DIR and the release folders under $FEDHUB_DOCKER_BASE are kept), then re-run this; it carries the old release's CA, certificates, passwords, authorised admins, policies and database credentials over to $ver. To keep the old release instead, run $FH_SELF without --artifact."
+  die "Federation Hub ${others//$'\n'/, } already has containers here, and this is release $ver. Running both would start a second MongoDB on the same database folder ($FEDHUB_DOCKER_DB_DIR) and clash on ports 9100-9102, so nothing was changed. To upgrade: remove the old containers with  sudo $FH_ENGINE rm -f$rm  (the database in $FEDHUB_DOCKER_DB_DIR and the release folders under $FEDHUB_DOCKER_BASE are kept), then re-run this; it carries the old release's CA, certificates, passwords, authorised admins, policies and database credentials over to $ver. To keep the old release instead, run $FH_SELF without --artifact."
 }
 
 # fh_docker_carry_over -- a release being set up for the first time (no CA
@@ -260,33 +211,68 @@ fh_docker_unpack() {
   fixed "unpacked Federation Hub $ver to $FEDHUB_DOCKER_BASE/$ver"
 }
 
-fh_docker_exists()  { as_root docker "$1" inspect "$2" >/dev/null 2>&1; }
-fh_docker_running() { [ "$(as_root docker container inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
+fh_docker_exists()  { fh_ctr "$1" inspect "$2" >/dev/null 2>&1; }
+fh_docker_running() { [ "$(fh_ctr container inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
 
-# Before the database container's first start: its entrypoint creates the
-# MongoDB user from dbUsername/dbPassword in the broker config, once. So the
-# password is only chosen while that container doesn't exist, and is never
-# a new one for a database folder that already holds data.
-fh_docker_configs() {
+# fh_db_credentials CONTAINER -- before that database container's first start:
+# the MongoDB user is created from dbUsername/dbPassword in the broker config,
+# once. So the password is only chosen while the container doesn't exist, and
+# is never a new one for a database folder that already holds data.
+fh_db_credentials() {
   local out rc creds=${FEDHUB_DOCKER_DB_CREDS:-$FEDHUB_DOCKER_BASE/.fedhub-db-credentials}
+  if fh_docker_exists container "$1"; then
+    fh_docker_db_creds save >/dev/null || warn "could not save a copy of the database credentials to $creds"
+    return 0
+  fi
+  rc=0; out=$(fh_docker_db_creds sync) || rc=$?
+  case "$rc/$out" in
+    0/kept) ;;
+    0/random) FH_CHANGED=1; fixed "federation-hub-broker.yml: set dbUsername dbPassword (database credentials)" ;;
+    0/restored:*) FH_CHANGED=1; fixed "federation-hub-broker.yml: database credentials of the existing database restored from ${out#restored:}" ;;
+    0/sample) warn "$FEDHUB_DOCKER_DB_DIR already holds a database and no saved password was found, so dbPassword in $FH_BROKER_YML was left as the release ships it. If the hub then can't log in to MongoDB, set dbUsername/dbPassword there to the ones that database was created with and re-run." ;;
+    3/*) die "$FEDHUB_DOCKER_DB_DIR already holds a database, but $FH_BROKER_YML has no dbPassword and none was saved ($creds), so the hub could not log in to it. Set dbUsername/dbPassword in $FH_BROKER_YML to the ones that database was created with -- or move $FEDHUB_DOCKER_DB_DIR aside to start with an empty database -- then re-run." ;;
+    *) die "could not set the database credentials in $FH_BROKER_YML" ;;
+  esac
+}
+
+fh_docker_configs() {
+  local out
   log "Federation Hub configuration"
   fh_cert_passwords
-  if ! fh_docker_exists container "$FH_DB_CONTAINER"; then
-    rc=0; out=$(fh_docker_db_creds sync) || rc=$?
-    case "$rc/$out" in
-      0/kept) ;;
-      0/random) fixed "federation-hub-broker.yml: set dbUsername dbPassword (database credentials)" ;;
-      0/restored:*) fixed "federation-hub-broker.yml: database credentials of the existing database restored from ${out#restored:}" ;;
-      0/sample) warn "$FEDHUB_DOCKER_DB_DIR already holds a database and no saved password was found, so dbPassword in $FH_BROKER_YML was left as the release ships it. If the hub then can't log in to MongoDB, set dbUsername/dbPassword there to the ones that database was created with and re-run." ;;
-      3/*) die "$FEDHUB_DOCKER_DB_DIR already holds a database, but $FH_BROKER_YML has no dbPassword and none was saved ($creds), so the hub could not log in to it. Set dbUsername/dbPassword in $FH_BROKER_YML to the ones that database was created with -- or move $FEDHUB_DOCKER_DB_DIR aside to start with an empty database -- then re-run." ;;
-      *) die "could not set the database credentials in $FH_BROKER_YML" ;;
-    esac
-  else
-    fh_docker_db_creds save >/dev/null || warn "could not save a copy of the database credentials to $creds"
-  fi
+  fh_docker_db_replace
+  fh_db_credentials "$FH_DB_CONTAINER"
   out=$(fh_yml_set "$FH_BROKER_YML" "dbHost=hub-db") || die "could not edit $FH_BROKER_YML"
   [ -n "$out" ] && { FH_CHANGED=1; fixed "federation-hub-broker.yml: dbHost hub-db"; }
   fh_configure_ymls
+}
+
+# fh_docker_db_dir -- which database this hub uses: the release's own, or
+# MongoDB 4.4 (lib/fedhub_engine.sh), which has its own folder and password.
+fh_docker_db_dir() {
+  FH_MONGO44=0
+  fh_mongo44_wanted || return 0
+  fh_mongo44_notice "$FEDHUB_DOCKER_DB_DIR"
+  FH_MONGO44=1
+  FEDHUB_DOCKER_DB_DIR="$FEDHUB_MONGO44_BASE/db"
+  FEDHUB_DOCKER_DB_CREDS="$FEDHUB_MONGO44_BASE/credentials"
+}
+
+# fh_docker_db_replace -- an existing database container of the other kind
+# (the release's, on a CPU without AVX; or 4.4, after its folder was moved
+# away) is stopped and renamed, not deleted, so the right one can take its place.
+fh_docker_db_replace() {
+  local have old
+  fh_docker_exists container "$FH_DB_CONTAINER" || return 0
+  have=$(fh_ctr container inspect -f '{{index .Config.Labels "c4raven.mongo"}}' "$FH_DB_CONTAINER" 2>/dev/null || true)
+  if [ "$FH_MONGO44" = 1 ]; then [ "$have" != 4.4 ] || return 0
+  else [ "$have" = 4.4 ] || return 0; fi
+  old="old-$FH_DB_CONTAINER-$(date +%Y%m%d-%H%M%S)"
+  fh_ctr stop "$FH_DB_CONTAINER" >/dev/null 2>&1 || true
+  fh_ctr rename "$FH_DB_CONTAINER" "$old" || die "could not rename the old database container $FH_DB_CONTAINER"
+  # Out of the hub's network too: there it would still answer to hub-db.
+  fh_ctr network disconnect -f "fedhub-$FH_VERSION" "$old" >/dev/null 2>&1 || true
+  FH_CHANGED=1
+  fixed "stopped the old database container and kept it as $old"
 }
 
 # The certificates without the hub running (it may exit straight away when
@@ -296,12 +282,12 @@ fh_docker_configs() {
 # a release's container.
 fh_docker_certs_offline() {
   local helper="c4raven-fedhub-certs-$FH_VERSION" rc=0
-  as_root docker rm -f "$helper" >/dev/null 2>&1 || true
-  as_root docker run -d --rm --name "$helper" --entrypoint sleep \
-    -v "$FH_DIR/tak:/opt/tak:z" "fedhub:$FH_VERSION" infinity >/dev/null \
+  fh_ctr rm -f "$helper" >/dev/null 2>&1 || true
+  fh_ctr run -d --rm --name "$helper" --entrypoint sleep \
+    -v "$FH_DIR/tak:/opt/tak:z" "${FH_IMG}fedhub:$FH_VERSION" infinity >/dev/null \
     || die "starting a temporary container to make the certificates failed (output above)."
   ( FH_CONTAINER=$helper; fh_certs ) || rc=$?
-  as_root docker rm -f "$helper" >/dev/null 2>&1 || true
+  fh_ctr rm -f "$helper" >/dev/null 2>&1 || true
   [ "$rc" = 0 ] || exit "$rc"
   FH_CHANGED=1
 }
@@ -323,44 +309,48 @@ fh_docker_containers() {
   fh_docker_exists container "$FH_CONTAINER" || fh_docker_ports_free
 
   if fh_docker_exists network "$net"; then ok "network $net exists"
-  else as_root docker network create "$net" >/dev/null && fixed "created network $net"; fi
+  else fh_ctr network create "$net" >/dev/null && fixed "created network $net"; fi
 
-  if fh_docker_exists image "fedhub-db:$ver"; then ok "image fedhub-db:$ver exists"
+  if [ "$FH_MONGO44" = 1 ]; then :   # its image is used as it is
+  elif fh_docker_exists image "${FH_IMG}fedhub-db:$ver"; then ok "image fedhub-db:$ver exists"
   else
-    retry as_root docker build -t "fedhub-db:$ver" -f "$FH_DIR/docker/Dockerfile.fedhub-db" "$FH_DIR" || die "building fedhub-db:$ver failed (output above)."
+    fh_ctr_build "${FH_IMG}fedhub-db:$ver" "$FH_DIR/docker/Dockerfile.fedhub-db" "$FH_DIR" || die "building fedhub-db:$ver failed (output above)."
     fixed "built image fedhub-db:$ver"
   fi
-  if fh_docker_exists image "fedhub:$ver"; then ok "image fedhub:$ver exists"
+  if fh_docker_exists image "${FH_IMG}fedhub:$ver"; then ok "image fedhub:$ver exists"
   else
-    retry as_root docker build -t "fedhub:$ver" -f "$FH_DIR/docker/Dockerfile.fedhub" "$FH_DIR" || die "building fedhub:$ver failed (output above)."
+    fh_ctr_build "${FH_IMG}fedhub:$ver" "$FH_DIR/docker/Dockerfile.fedhub" "$FH_DIR" || die "building fedhub:$ver failed (output above)."
     fixed "built image fedhub:$ver"
   fi
 
   # The database: data on the host (outside the release folder, so an
   # upgrade keeps it). 27017 is deliberately NOT published: a host mongod may
   # already have it, and the hub reaches it by the network alias hub-db.
-  if fh_docker_exists container "$FH_DB_CONTAINER"; then
+  if [ "$FH_MONGO44" = 1 ]; then
+    fh_mongo44_run "$FH_DB_CONTAINER" --network "$net" --network-alias hub-db -- --bind_ip_all
+    fh_mongo44_user "$FH_DB_CONTAINER" 27017
+  elif fh_docker_exists container "$FH_DB_CONTAINER"; then
     if fh_docker_running "$FH_DB_CONTAINER"; then ok "container $FH_DB_CONTAINER running"
-    else as_root docker start "$FH_DB_CONTAINER" >/dev/null && fixed "started $FH_DB_CONTAINER"; fi
+    else fh_ctr start "$FH_DB_CONTAINER" >/dev/null && fixed "started $FH_DB_CONTAINER"; fi
   else
     as_root mkdir -p "$FEDHUB_DOCKER_DB_DIR"
-    as_root docker run -d -it --restart unless-stopped \
+    fh_ctr run -d -it --restart unless-stopped \
       -v "$FEDHUB_DOCKER_DB_DIR:/var/lib/mongodb:z" \
       -v "$FH_HOME/configs:$FH_CONTAINER_HOME/configs:z" \
       --network "$net" --network-alias hub-db \
-      --name "$FH_DB_CONTAINER" "fedhub-db:$ver" >/dev/null || die "starting $FH_DB_CONTAINER failed (output above)."
+      --name "$FH_DB_CONTAINER" "${FH_IMG}fedhub-db:$ver" >/dev/null || die "starting $FH_DB_CONTAINER failed (output above)."
     fixed "started $FH_DB_CONTAINER (data in $FEDHUB_DOCKER_DB_DIR)"
   fi
 
   if fh_docker_exists container "$FH_CONTAINER"; then
     if fh_docker_running "$FH_CONTAINER"; then ok "container $FH_CONTAINER running"
-    else as_root docker start "$FH_CONTAINER" >/dev/null && fixed "started $FH_CONTAINER"; fi
+    else fh_ctr start "$FH_CONTAINER" >/dev/null && fixed "started $FH_CONTAINER"; fi
   else
-    as_root docker run -d -it --restart unless-stopped \
+    fh_ctr run -d -it --restart unless-stopped \
       -v "$FH_DIR/tak:/opt/tak:z" \
       -p 9100:9100 -p 9101:9101 -p 9102:9102 \
       --network "$net" \
-      --name "$FH_CONTAINER" "fedhub:$ver" >/dev/null || die "starting $FH_CONTAINER failed (output above)."
+      --name "$FH_CONTAINER" "${FH_IMG}fedhub:$ver" >/dev/null || die "starting $FH_CONTAINER failed (output above)."
     fixed "started $FH_CONTAINER (ports 9100-9102)"
   fi
   # Not running, and the keystore its config names was never made: make the
@@ -368,14 +358,19 @@ fh_docker_containers() {
   if ! fh_docker_running "$FH_CONTAINER" && ! as_root test -s "$FH_FILES/$HOST.jks"; then
     warn "$FH_CONTAINER is not running; making the certificates in a temporary container, then starting it again"
     fh_docker_certs_offline
-    as_root docker start "$FH_CONTAINER" >/dev/null || true
+    fh_ctr start "$FH_CONTAINER" >/dev/null || true
   fi
-  fh_docker_running "$FH_CONTAINER" || { as_root docker logs --tail 60 "$FH_CONTAINER" || true; die "$FH_CONTAINER is not running (log above)."; }
+  fh_docker_running "$FH_CONTAINER" || { fh_ctr logs --tail 60 "$FH_CONTAINER" || true; die "$FH_CONTAINER is not running (log above)."; }
+  if [ "$FH_ENGINE" = podman ]; then
+    fh_ctr_boot fedhub-containers "TAK Federation Hub containers" "$FH_DB_CONTAINER" "$FH_CONTAINER"
+    fh_ctr exec "$FH_CONTAINER" getent hosts hub-db </dev/null >/dev/null 2>&1 \
+      || warn "the hub can't find its database by name (hub-db), so it runs without one: check that aardvark-dns is installed, then: sudo podman restart $FH_CONTAINER"
+  fi
 }
 
 fh_docker_authorize() {
   if fh_admin_authorized; then ok "fedhub-admin is an authorised admin"; return 0; fi
-  as_root docker exec "$FH_CONTAINER" java -jar "$FH_CONTAINER_HOME/jars/federation-hub-manager.jar" "$FH_CONTAINER_HOME/certs/files/$FEDHUB_ADMIN_CN.pem" </dev/null \
+  fh_ctr exec "$FH_CONTAINER" java -jar "$FH_CONTAINER_HOME/jars/federation-hub-manager.jar" "$FH_CONTAINER_HOME/certs/files/$FEDHUB_ADMIN_CN.pem" </dev/null \
     || die "authorising $FEDHUB_ADMIN_CN.pem inside $FH_CONTAINER failed (output above)."
   fh_mark_authorized
   FH_CHANGED=1; fixed "authorised fedhub-admin for the admin UI"
@@ -385,14 +380,14 @@ fh_docker_authorize() {
 # inside the container instead.
 fh_docker_ports_up() {
   # shellcheck disable=SC2016  # expanded by the shell inside the container
-  as_root docker exec "$FH_CONTAINER" bash -c 'for p in "$@"; do (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null || exit 1; done' _ "$@" </dev/null >/dev/null 2>&1
+  fh_ctr exec "$FH_CONTAINER" bash -c 'for p in "$@"; do (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null || exit 1; done' _ "$@" </dev/null >/dev/null 2>&1
 }
 
 fh_docker_start() {
   local ports i
   log "Starting Federation Hub"
   if [ "${FH_CHANGED:-0}" = 1 ]; then
-    as_root docker restart "$FH_CONTAINER" >/dev/null && fixed "restarted $FH_CONTAINER to load the certificates and configuration"
+    fh_ctr restart "$FH_CONTAINER" >/dev/null && fixed "restarted $FH_CONTAINER to load the certificates and configuration"
   fi
   ports=$(fh_expected_ports)
   for ((i = 0; i < FEDHUB_WAIT_SECS; i += 2)); do
@@ -400,14 +395,14 @@ fh_docker_start() {
     fh_docker_ports_up $ports && { ok "listening on ${ports// /, }"; return 0; }
     sleep 2
   done
-  as_root docker logs --tail 60 "$FH_CONTAINER" || true
+  fh_ctr logs --tail 60 "$FH_CONTAINER" || true
   die "Federation Hub did not open ports ${ports// /, } within ${FEDHUB_WAIT_SECS}s (log above)."
 }
 
 # fh_docker_install [ZIP]
 fh_docker_install() {
   local zip=${1:-} ver
-  fh_docker_engine
+  fh_engine
   if [ -n "$zip" ]; then
     ver=$(fh_docker_zip_version "$zip") || exit 1
     fh_docker_preflight "$ver"
@@ -421,6 +416,7 @@ fh_docker_install() {
     ok "using the unpacked release $FEDHUB_DOCKER_BASE/$ver"
   fi
   fh_set_context docker "$ver"
+  fh_docker_db_dir
   fh_docker_carry_over
   fh_docker_configs
   fh_docker_containers
@@ -438,7 +434,7 @@ fh_docker_installed() {
   [ -n "$ver" ] || ver=$(fh_docker_unpacked_version)
   [ -n "$ver" ] || return 1
   fh_set_context docker "$ver"
-  command -v docker >/dev/null 2>&1 || return 1
+  fh_engine_detect || return 1
   fh_docker_running "$FH_CONTAINER" && fh_docker_running "$FH_DB_CONTAINER" || return 1
   as_root test -s "$FH_FILES/ca.pem" && as_root test -s "$FH_FILES/$FEDHUB_ADMIN_CN.pem" && fh_admin_authorized
 }

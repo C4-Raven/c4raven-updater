@@ -215,8 +215,44 @@ the installer as (a subfolder is fine). It is then found without you
 typing the path.
 
 Not supported: the `.deb` on Debian 13 (it needs OpenJDK 17, which Debian
-13 does not ship; use the Docker `.zip`), Debian on ARM (MongoDB only
-publishes amd64 packages for Debian), and Docker installed as a snap.
+13 does not ship; use the Docker `.zip`), and Debian on ARM (MongoDB only
+publishes amd64 packages for Debian).
+
+#### Docker or Podman
+
+The Docker release runs on either. The installer uses the one that is
+already there. If there is none it installs Podman on Rocky / Alma / RHEL 9
+and Docker on Ubuntu / Debian. Nothing that is installed gets replaced.
+With Podman, `fedhub-containers.service` starts the containers at boot.
+`RAVEN_FEDHUB_ENGINE=podman` (or `docker`) picks one yourself. Podman must be
+version 4 or newer for the Docker release.
+
+#### Virtual machines without AVX
+
+Current MongoDB needs a CPU with AVX, and a VM whose processor type is not
+"host" (Proxmox `kvm64` or `x86-64-v2-AES`, plain QEMU) usually has none. The
+installer then runs **MongoDB 4.4** in a container instead, and says so.
+
+- MongoDB 4.4 works with Federation Hub but no longer gets security fixes. It
+  only accepts connections from this machine, with a password.
+- Its data is in `/var/lib/fedhub-mongodb44`.
+- If the hub already has a database from MongoDB 5 or newer (the VM used to have
+  AVX), the installer stops, changes nothing and says where that database is.
+  Give the VM a CPU type with AVX again. Or leave the old database where it is
+  and start with an empty one: `RAVEN_FEDHUB_NEW_DATABASE=1 ./install-fedhub.sh`.
+  Only the last few days of mission updates are kept in it; certificates,
+  partners and policies are elsewhere. `update.sh` reports this and carries on.
+- If the machine gets a CPU with AVX later, the hub keeps using MongoDB 4.4
+  and its data. To change to a current MongoDB (with an empty database), move
+  the folder away and run the installer again:
+
+```
+sudo mv /var/lib/fedhub-mongodb44 /var/lib/fedhub-mongodb44.old
+./install-fedhub.sh
+```
+
+Rocky / Alma / RHEL 9 themselves need at least an `x86-64-v2` processor type;
+they do not boot on `kvm64`.
 
 ### 2. Run the installer
 
@@ -260,6 +296,7 @@ switch to the new name.
 Every step checks first and only does what is missing:
 
 - MongoDB (Federation Hub's database), with a password-protected user
+  (MongoDB 4.4 on a CPU without AVX, see above)
 - Federation Hub itself, from the `.deb` (a systemd service) or the Docker
   release (two containers)
 - its CA and certificates: the server certificate for your host, an admin

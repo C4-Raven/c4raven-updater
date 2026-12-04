@@ -196,10 +196,9 @@ fh_cpu_lacks_avx() {
 # anything is installed.
 fh_deb_preflight() {
   local deb=${1:-} abs
-  command -v "$FEDHUB_MONGOD_BIN" >/dev/null 2>&1 || fh_deb_mongo_arch_ok
-  if fh_cpu_lacks_avx; then
-    die "this CPU has no AVX (as the operating system sees it), and MongoDB, which Federation Hub needs, will not start without it. $(fh_mongo_cpu_note) Change the VM's CPU type, reboot, and re-run."
-  fi
+  FH_MONGO44=0
+  if fh_mongo44_wanted; then FH_MONGO44=1
+  else command -v "$FEDHUB_MONGOD_BIN" >/dev/null 2>&1 || fh_deb_mongo_arch_ok; fi
   [ -n "$deb" ] || return 0
   abs=$(readlink -f "$deb")
   [ "$(dpkg-deb -f "$abs" Version 2>/dev/null || true)" = "$(fh_deb_installed_version)" ] && return 0
@@ -207,8 +206,24 @@ fh_deb_preflight() {
 }
 
 fh_deb_prereqs() {
-  local repo ver suite key list tmp
   log "MongoDB and Java"
+  if [ "$FH_MONGO44" = 1 ]; then
+    fh_mongo44_notice "$(fh_old_db_dir)"
+    fh_engine
+  else
+    fh_deb_mongod
+  fi
+  if [ "$(fh_java_major)" -ge 17 ] 2>/dev/null; then
+    ok "Java $(fh_java_major) present"
+  else
+    # Debian 13 has no 17; 21 runs Federation Hub too.
+    pkg_install openjdk-17-jre-headless || pkg_install openjdk-21-jre-headless || die "could not install Java 17+ (openjdk-17-jre-headless)"
+    fixed "installed Java $(fh_java_major)"
+  fi
+}
+
+fh_deb_mongod() {
+  local repo ver suite key list tmp
   if command -v "$FEDHUB_MONGOD_BIN" >/dev/null 2>&1; then
     ok "mongod present"
   else
@@ -244,13 +259,6 @@ fh_deb_prereqs() {
     fi
   else
     warn "no systemd: start mongod yourself (mongod --config $MONGOD_CONF)"
-  fi
-  if [ "$(fh_java_major)" -ge 17 ] 2>/dev/null; then
-    ok "Java $(fh_java_major) present"
-  else
-    # Debian 13 has no 17; 21 runs Federation Hub too.
-    pkg_install openjdk-17-jre-headless || pkg_install openjdk-21-jre-headless || die "could not install Java 17+ (openjdk-17-jre-headless)"
-    fixed "installed Java $(fh_java_major)"
   fi
 }
 
@@ -349,9 +357,31 @@ fh_deb_mongo_wait_login() {
   done
 }
 
+# fh_deb_mongo44 -- the database for a CPU without AVX: MongoDB 4.4 in a
+# container on the host's own network, so it listens on 127.0.0.1 only and
+# depends on no container network or port forwarding.
+fh_deb_mongo44() {
+  local out c=$FEDHUB_MONGO44_UNIT
+  FEDHUB_DOCKER_DB_DIR="$FEDHUB_MONGO44_BASE/db" FEDHUB_DOCKER_DB_CREDS="$FEDHUB_MONGO44_BASE/credentials"
+  fh_db_credentials "$c"
+  out=$(fh_yml_set "$FH_BROKER_YML" "dbHost=127.0.0.1" "dbPort=$FEDHUB_MONGO44_PORT") || die "could not edit $FH_BROKER_YML"
+  [ -n "$out" ] && { FH_CHANGED=1; fixed "federation-hub-broker.yml: set $out (MongoDB 4.4)"; }
+  fh_mongo44_run "$c" --network host -- --bind_ip 127.0.0.1 --port "$FEDHUB_MONGO44_PORT"
+  fh_mongo44_user "$c" "$FEDHUB_MONGO44_PORT"
+  fh_ctr_boot "$FEDHUB_MONGO44_UNIT" "MongoDB 4.4 for TAK Federation Hub" "$c"
+}
+
 fh_deb_mongo_auth() {
-  local has_pw=0 has_auth=0 rc
+  local has_pw=0 has_auth=0 rc out
   log "MongoDB authentication"
+  if [ "$FH_MONGO44" = 1 ]; then fh_deb_mongo44; return 0; fi
+  # Back on the packaged MongoDB (the 4.4 folder was moved away).
+  if [ "$(fh_yml_get "$FH_BROKER_YML" dbPort)" = "$FEDHUB_MONGO44_PORT" ]; then
+    out=$(fh_yml_set "$FH_BROKER_YML" "dbHost=localhost" "dbPort=27017") || die "could not edit $FH_BROKER_YML"
+    FH_CHANGED=1; fixed "federation-hub-broker.yml: set $out (the packaged MongoDB)"
+    # Its unit stops the 4.4 container too; the container itself is kept.
+    [ "$HAS_SYSTEMD" = 1 ] && { as_root systemctl disable --now "$FEDHUB_MONGO44_UNIT" >/dev/null 2>&1 || true; }
+  fi
   fh_deb_mongosh
   as_root grep -qE '^dbPassword:[[:space:]]*["'"'"']?[^"'"'"'[:space:]]' "$FH_BROKER_YML" 2>/dev/null && has_pw=1
   as_root grep -qE '^[[:space:]]*authorization:[[:space:]]*["'"'"']?enabled' "$MONGOD_CONF" 2>/dev/null && has_auth=1
@@ -428,7 +458,29 @@ fh_deb_unit_outdated() {
   ! as_root grep -q '^Restart=' "$u"
 }
 
-fh_deb_unit() {
+# fh_deb_unit_db -- our unit waits for the database it uses. The hub connects
+# once, when it starts, and runs without a database if that fails, so with
+# MongoDB 4.4 the unit also waits for the port.
+fh_deb_unit_db() {
+  local u="$SYSTEMD_DIR/federation-hub.service" m=$FEDHUB_MONGO44_UNIT tmp
+  as_root grep -q 'federation-hub-broker\.sh' "$u" 2>/dev/null || return 0
+  tmp=$(mktemp)
+  if fh_mongo44_wanted && ! fh_mongo44_blocked; then
+    as_root sed -E "/^After=/s/\bmongod\.service/$m.service/; s/^Requires=mongod\.service\$/Wants=$m.service/" "$u" > "$tmp"
+    grep -q '^ExecStartPre=.*/dev/tcp/' "$tmp" || sed -i "/^\[Service\]/a ExecStartPre=/bin/bash -c \"for i in {1..60}; do (exec 3<>/dev/tcp/127.0.0.1/$FEDHUB_MONGO44_PORT) 2>/dev/null \&\& exit 0; sleep 1; done; exit 0\"" "$tmp"
+  else
+    as_root sed -E "/^After=/s/\b$m\.service/mongod.service/; s/^Wants=$m\.service\$/Requires=mongod.service/; /^ExecStartPre=.*\/dev\/tcp\/127\.0\.0\.1\/$FEDHUB_MONGO44_PORT\)/d" "$u" > "$tmp"
+  fi
+  if fh_install_file 644 "$FH_ROOT_OWNER" "$u" < "$tmp"; then
+    [ "$HAS_SYSTEMD" = 1 ] && as_root systemctl daemon-reload
+    fixed "federation-hub.service waits for the hub's database"
+  fi
+  rm -f "$tmp"
+}
+
+fh_deb_unit() { fh_deb_unit_write; fh_deb_unit_db; }
+
+fh_deb_unit_write() {
   local u="$SYSTEMD_DIR/federation-hub.service" bak=""
   if fh_deb_unit_outdated; then
     bak="$u.bak-$(date +%Y%m%d-%H%M%S)"
