@@ -124,7 +124,16 @@ FH_ENGINE=""
 FH_IMG=""    # prefix of locally built images: podman names them localhost/...
 FH_PODMAN_HELPERS="${FH_PODMAN_HELPERS:-/usr/libexec/podman /usr/lib/podman /usr/local/libexec/podman}"
 
-fh_ctr() { as_root "${FH_ENGINE:-docker}" "$@"; }
+# podman leaves a monitor process behind for every container it starts, which
+# would keep the updater's lock (descriptor 9) and the terminal open with it:
+# every later run would say "already running". Don't hand them over.
+fh_ctr() {
+  (
+    exec 9>&-
+    [ -z "$FH_TTY_FD" ] || exec {FH_TTY_FD}<&-
+    as_root "${FH_ENGINE:-docker}" "$@"
+  )
+}
 fh_engine_use() {
   FH_ENGINE=$1
   if [ "$1" = podman ]; then FH_IMG=localhost/; else FH_IMG=""; fi

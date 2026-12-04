@@ -5,7 +5,7 @@
 #
 # Federation Hub is licensed: download it from tak.gov first, as either
 #   takserver-fed-hub_<ver>_all.deb          (Debian / Ubuntu)
-#   takserver-fed-hub-docker-<ver>.zip       (Docker; Debian / Ubuntu / RHEL / Rocky 9)
+#   takserver-fed-hub-docker-<ver>.zip       (Docker or Podman; Debian / Ubuntu / RHEL / Rocky 9)
 # Without --artifact it is looked for in ~/Downloads (three levels deep).
 #
 #   --artifact PATH  the .deb or Docker .zip (--deb is the same)
@@ -30,7 +30,7 @@
 #
 # Environment: RAVEN_FEDHUB_ARTIFACT (or RAVEN_FEDHUB_DEB), RAVEN_DOMAIN (host),
 # RAVEN_USER (raven), RAVEN_HOME (/crw/raven, or /opt/raven), RAVEN_DATA_DIR ($RAVEN_HOME/data),
-# RAVEN_VENV. Skip (do nothing, exit 2): RAVEN_FEDHUB_SKIP=1, or
+# RAVEN_VENV, RAVEN_FEDHUB_ENGINE (docker or podman; default: the one that is here). Skip (do nothing, exit 2): RAVEN_FEDHUB_SKIP=1, or
 # RAVEN_FEDHUB_ARTIFACT / RAVEN_FEDHUB_DEB set to an empty value.
 #
 # Exit: 0 installed and connected (or already was), 2 skipped (declined,

@@ -303,7 +303,8 @@ case "$1" in
     case "$4" in *Labels*) grep -q -- "c4raven.mongo=4.4 .*--name $n " "$L/$E" && echo 4.4; exit 0 ;; esac
     [ "$3" = -f ] && cat "$D/containers/$n"; exit 0 ;;
   build) shift; while [ "$#" -gt 0 ]; do [ "$1" = -t ] && touch "$D/images/${2//\//_}"; shift; done ;;
-  run) n=""; shift; while [ "$#" -gt 0 ]; do [ "$1" = --name ] && n=$2; shift; done
+  run) [ -e /proc/$$/fd/9 ] && echo "$*" >> "$L/lock-leak"
+       n=""; shift; while [ "$#" -gt 0 ]; do [ "$1" = --name ] && n=$2; shift; done
        case " $* $(tail -n 1 "$L/$E")" in *c4raven.mongo=4.4*) mkdir -p "$FEDHUB_MONGO44_BASE/db"; touch "$FEDHUB_MONGO44_BASE/db/WiredTiger" ;; esac
        state "$n" > "$D/containers/$n"; echo id ;;
   start) state "$2" > "$D/containers/$2" ;;
@@ -477,6 +478,7 @@ test_podman_e2e() {
   check "the release's Dockerfile untouched" grep -qx "FROM mongo:6.0" "$f/Dockerfile.fedhub-db"
   check "online: package steps kept" grep -q "apt-get install" "$f/Dockerfile.fedhub.podman"
   check "local images as localhost/..." grep -q "run .*localhost/fedhub:$V2\$" "$L/podman"
+  check "the updater's lock is not left with a container" test ! -e "$L/lock-leak"
   check "SELinux labels on the mounts" grep -q -- "-v $FEDHUB_DOCKER_BASE/$V2/tak:/opt/tak:z" "$L/podman"
   check "database by name on the hub's network" grep -q -- "--network fedhub-$V2 --network-alias hub-db --name fedhub-db-$V2" "$L/podman"
   check "boot unit: database first, then the hub" test "$(grep -oE 'start fedhub.*' "$u" | tr '\n' ' ')" = "start fedhub-db-$V2 start fedhub-$V2 "
