@@ -69,6 +69,22 @@ fetch() {  # fetch RELPATH DEST  (from the setup repo, with retries)
   return "$rc"
 }
 
+# el_setup 'SHELL CODE' -- Rocky/RHEL only: run CODE as root with the installer's
+# own lib/distro.sh loaded (PostgreSQL's first start, SELinux labels, firewalld,
+# nginx's stock site), so that a repair and an install do the same thing.
+EL_SHIM=""
+el_setup() {
+  [[ "$DISTRO_FAMILY" == rhel ]] || return 0
+  if [[ -z "$EL_SHIM" ]]; then
+    EL_SHIM="$(mktemp)"
+    cat /usr/share/c4raven-server/lib/distro.sh > "$EL_SHIM" 2>/dev/null \
+      || retry curl -fsSL "$SETUP_REPO_RAW/lib/distro.sh" -o "$EL_SHIM" \
+      || { rm -f "$EL_SHIM"; EL_SHIM=""; warn "could not fetch lib/distro.sh from $SETUP_REPO_RAW; some Rocky/RHEL settings were not checked"; return 0; }
+  fi
+  as_root env WEBROOT="$WEBROOT" DATA_DIR="$DATA_DIR" APP_HOME="$APP_HOME" \
+    bash -c '. "$0"; detect_distro || true; '"$1" "$EL_SHIM"
+}
+
 systemd_notice
 
 # The legacy layout (one login user, venv ~/.raven_venv) uses the same
@@ -104,7 +120,9 @@ CFG="$DATA_DIR/config.yml"
 # ---- 0. prerequisites ---------------------------------------------------------
 log "Checking prerequisites"
 missing=()
-for c in psql nginx git curl rsync openssl; do
+need="psql nginx curl rsync openssl"
+[[ "$BACKEND" == source ]] && need="$need git"   # the offline packages don't need it
+for c in $need; do
   command -v "$c" >/dev/null 2>&1 || as_root test -x "/usr/sbin/$c" || missing+=("$c")
 done
 command -v rabbitmq-plugins >/dev/null 2>&1 || as_root test -x /usr/sbin/rabbitmq-plugins || missing+=("rabbitmq-server")
@@ -143,7 +161,7 @@ if [[ "$BACKEND" == source ]]; then
     ok "backend venv is complete"
   fi
 else
-  as_app test -x "$VENV/bin/raven" || die "$VENV is incomplete: finish the offline package with: sudo dpkg --configure -a (or reinstall the offline bundle)."
+  as_app test -x "$VENV/bin/raven" || die "$VENV is incomplete: run install.sh from the offline download again."
   ok "offline package venv present"
 fi
 
@@ -161,9 +179,9 @@ fi
 # ---- 2. PostgreSQL ------------------------------------------------------------------
 log "PostgreSQL"
 if [[ "$HAS_SYSTEMD" == 1 ]]; then
-  if [[ "$DISTRO_FAMILY" == rhel ]] && ! as_root test -f /var/lib/pgsql/data/PG_VERSION; then
-    as_root postgresql-setup --initdb && fixed "initialised the PostgreSQL cluster"
-  fi
+  # EL: creates the cluster, and lets the app log in with its password
+  # (EL's default for 127.0.0.1 is ident, which always fails).
+  el_setup pg_init || warn "PostgreSQL's first-time setup reported an error (above)"
   unit_active "$PG_SERVICE" || { as_root systemctl enable --now "$PG_SERVICE" && fixed "started $PG_SERVICE"; }
 fi
 for i in $(seq 1 15); do as_postgres "psql -XtAc 'select 1'" >/dev/null 2>&1 && break; sleep 2; done
@@ -193,7 +211,9 @@ elif ! PGPASSWORD="$db_password" psql -XtAq -h 127.0.0.1 -U "$DB_NAME" -d postgr
   fixed "reset role $DB_NAME's password to the one in config.yml"
 fi
 if [[ "$(as_postgres "psql -XtAc \"SELECT 1 FROM pg_database WHERE datname='$DB_NAME'\"")" != 1 ]]; then
-  as_postgres "psql -Xqc 'CREATE DATABASE $DB_NAME;'"
+  # UTF8 even on a cluster made without a UTF-8 locale (an EL minimal install).
+  as_postgres "psql -Xqc \"CREATE DATABASE $DB_NAME ENCODING 'UTF8' TEMPLATE template0;\"" \
+    || as_postgres "psql -Xqc \"CREATE DATABASE $DB_NAME ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0;\""
   fixed "created database $DB_NAME"
 fi
 as_postgres "psql -Xqc 'GRANT ALL PRIVILEGES ON DATABASE \"$DB_NAME\" TO $DB_NAME;'" >/dev/null
@@ -270,7 +290,8 @@ if as_root grep -qs MTX_TOKEN "$MTX_DIR/mediamtx.yml"; then
     warn "config.yml has no RAVEN_MEDIAMTX_TOKEN; mediamtx.yml still has the placeholder"
   fi
 fi
-if ! as_root test -f /etc/systemd/system/mediamtx.service; then
+# unit_exists: the .deb and .rpm ship theirs outside /etc; don't shadow it.
+if ! unit_exists mediamtx; then
   as_root tee /etc/systemd/system/mediamtx.service >/dev/null <<EOF
 [Unit]
 Wants=network.target
@@ -304,7 +325,8 @@ fi
 subst_certs() {
   as_root sed -i -e "s~SERVER_CERT_FILE~$DATA_DIR/ca/certs/raven/raven.pem~g" \
                  -e "s~SERVER_KEY_FILE~$DATA_DIR/ca/certs/raven/raven.nopass.key~g" \
-                 -e "s~CA_CERT_FILE~$DATA_DIR/ca/ca.pem~g" "$1"
+                 -e "s~CA_CERT_FILE~$DATA_DIR/ca/ca.pem~g" \
+                 -e "s~CA_CRL_FILE~$DATA_DIR/ca/ca.crl~g" "$1"
 }
 for s in raven_http raven_https raven_certificate_enrollment; do
   f="$(nginx_site_file "$s")"
@@ -327,8 +349,16 @@ done
 # Debian's welcome page would answer port 80 instead of raven_http.
 [[ -n "$NGINX_SITES_ENABLED_DIR" ]] && as_root test -e "$NGINX_SITES_ENABLED_DIR/default" \
   && { as_root rm -f "$NGINX_SITES_ENABLED_DIR/default"; NGINX_CHANGED=1; fixed "disabled the distro's default nginx site"; }
-if [[ "$DISTRO_FAMILY" == rhel ]] && command -v getenforce >/dev/null 2>&1 && [[ "$(getenforce)" != Disabled ]]; then
-  as_root setsebool -P httpd_can_network_connect 1 2>/dev/null || true
+# Rocky/RHEL: the stock site in nginx.conf, SELinux (nginx may not reach the
+# backend, bind our ports or read the certificates without it) and firewalld.
+# The ports are install.sh's list.
+nginx_conf_was="$(as_root cksum "$NGINX_CONF")"
+el_setup 'nginx_disable_default_site
+  selinux_fixup; selinux_label_like_opt "$(dirname "$APP_HOME")"; selinux_fix_certs "$DATA_DIR/ca"' || true
+[[ "$(as_root cksum "$NGINX_CONF")" == "$nginx_conf_was" ]] || { NGINX_CHANGED=1; fixed "disabled the distro's default nginx site"; }
+if ! as_root grep -qsi '^RAVEN_OPEN_FIREWALL=false' /etc/c4raven-server/setup.conf; then
+  el_setup 'firewall_open 80/tcp 443/tcp 8080/tcp 8443/tcp 8446/tcp 8322/tcp 1936/tcp 8883/tcp \
+              8554/tcp 1935/tcp 8189/udp 8890/udp 8089/tcp' || true
 fi
 nginx_harden || true
 if as_root nginx -t >/dev/null 2>&1; then
@@ -358,8 +388,7 @@ if ! as_root test -f "$WEBROOT/index.html" || [[ "${REBUILD_UI:-0}" == 1 ]]; the
       as_app_sh "cd $APP_HOME/c4raven-ui && git checkout -- src/_versions.ts yarn.lock 2>/dev/null; true"
       retry as_app_sh "cd $APP_HOME/c4raven-ui && git pull --ff-only origin main" || warn "could not update c4raven-ui; building what is checked out"
     fi
-    COREPACK="$(command -v corepack || true)"
-    [[ -n "$COREPACK" ]] || die "corepack not found (Node 22 from NodeSource ships it). Re-run install.sh, or: sudo npm install -g corepack"
+    ui_build_tools "$APP_USER"
     retry as_app_sh "cd $APP_HOME/c4raven-ui && COREPACK_ENABLE_DOWNLOAD_PROMPT=0 $(q "$COREPACK") yarn install --immutable" || die "yarn install failed (output above)."
     if ! as_app_sh "cd $APP_HOME/c4raven-ui && COREPACK_ENABLE_DOWNLOAD_PROMPT=0 $(q "$COREPACK") yarn build"; then
       free -h 2>/dev/null || true
@@ -480,11 +509,7 @@ auth_http.topic_path    = http://127.0.0.1:8081/api/rabbitmq/topic
 EOF
 # RabbitMQ 4.x refuses the transient non-exclusive queues the services
 # declare unless re-permitted; 3.x refuses to start on that key.
-if command -v dpkg-query >/dev/null 2>&1; then
-  RABBIT_PKG_VERSION=$(dpkg-query -W -f='${Version}' rabbitmq-server 2>/dev/null || true)
-else
-  RABBIT_PKG_VERSION=$(rpm -q --qf '%{VERSION}' rabbitmq-server 2>/dev/null || true)
-fi
+RABBIT_PKG_VERSION=$(rabbit_pkg_version)
 RABBIT_MAJOR=$(printf '%s' "${RABBIT_PKG_VERSION#*:}" | cut -d. -f1)
 case "$RABBIT_MAJOR" in ''|*[!0-9]*) RABBIT_MAJOR=0 ;; esac
 [[ "$RABBIT_MAJOR" -ge 4 ]] && echo "deprecated_features.permit.transient_nonexcl_queues = true" >> "$want"
@@ -556,7 +581,7 @@ write_unit() {  # write_unit NAME  (content on stdin), only if it doesn't exist
   # An existing unit anywhere (install.sh's in /etc, the .deb/.rpm's in
   # /lib or /usr/lib, or an admin's edit) is kept as it is: only fill in
   # what's missing, and never shadow a packaged unit with an /etc copy.
-  if ! unit_exists "$1.service"; then
+  if ! unit_exists "$1"; then
     as_root install -m 644 "$tmp" "/etc/systemd/system/$1.service"
     UNITS_CHANGED=1; fixed "wrote $1.service"
   fi
@@ -686,6 +711,7 @@ fi
 # Offered (or reconnected) last, once Raven itself is up; never fails this script.
 export RAVEN_USER="$APP_USER" RAVEN_HOME="$APP_HOME" RAVEN_DATA_DIR="$DATA_DIR" RAVEN_VENV="$VENV"
 fedhub_section raven
+rm -f "${EL_SHIM:-}"
 
 echo
 echo "finish-install.sh done."

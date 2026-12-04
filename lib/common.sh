@@ -136,6 +136,35 @@ pkg_install() {
   fi
 }
 
+# ---- what the web UI build needs ---------------------------------------------------
+# ui_build_tools OWNER -- sets COREPACK to a corepack OWNER can run, after making
+# sure node is new enough for the UI build (20.19+, 22.12+ or 23+).
+#   - EL's default nodejs module stream is 18: switch it to 22.
+#   - EL's nodejs has no corepack. The .rpm's setup installs it with npm into
+#     /usr/local/bin, which is on neither sudo's nor a system account's PATH.
+ui_build_tools() {
+  local owner=$1
+  local node_ok='node -e "const [a, b] = process.versions.node.split(\".\").map(Number); process.exit((a === 20 && b >= 19) || (a === 22 && b >= 12) || a >= 23 ? 0 : 1)"'
+  if ! as_user_sh "$owner" "$node_ok" >/dev/null 2>&1; then
+    if [ "$DISTRO_FAMILY" = rhel ]; then
+      retry as_root dnf -y -q module switch-to nodejs:22 && pkg_install nodejs npm \
+        || die "Could not install Node.js 22 (output above), which the web UI build needs. The old UI is still deployed."
+      fixed "installed Node.js 22 (module stream nodejs:22)"
+    else
+      die "The web UI build needs Node.js 22 (or 20.19+); $owner has $(as_user_sh "$owner" 'node --version' 2>/dev/null || echo none). Install it from https://deb.nodesource.com and re-run. The old UI is still deployed."
+    fi
+  fi
+  COREPACK=$(as_user_sh "$owner" 'command -v corepack' 2>/dev/null | tail -n 1 || true)
+  [ -n "$COREPACK" ] || [ ! -x /usr/local/bin/corepack ] || COREPACK=/usr/local/bin/corepack
+  if [ -z "$COREPACK" ]; then
+    command -v npm >/dev/null 2>&1 || pkg_install npm || true
+    retry as_root npm install -g corepack >/dev/null \
+      || die "corepack (which runs the yarn version c4raven-ui pins) could not be installed. Try: sudo npm install -g corepack"
+    COREPACK="$(as_root npm prefix -g)/bin/corepack"
+    fixed "installed corepack"
+  fi
+}
+
 # ---- systemd or not -------------------------------------------------------------
 # Inside a container whose PID 1 is not systemd (plain `docker run`), there is
 # no service manager to restart anything with. Don't crash on that: do every
@@ -222,6 +251,68 @@ follow_rewritten_upstream() {
   printf '%s\n' "$old"
 }
 
+# ---- an updater that is not a git checkout ----
+# The Rocky 9 downloads install a copy in /usr/local/lib/c4raven-updater. Its
+# SNAPSHOT file holds the date of the commit it was packed from (git fills it
+# in when packing), and GitHub's archive of master carries the same file.
+UPDATER_TARBALL="${UPDATER_TARBALL:-https://github.com/C4-Raven/c4raven-updater/archive/refs/heads/master.tar.gz}"
+snapshot_time() {
+  local t=0
+  [ ! -f "$1/SNAPSHOT" ] || read -r t _ < "$1/SNAPSHOT" || true
+  case "$t" in ''|*[!0-9]*) t=0 ;; esac   # not filled in: unknown, so oldest
+  printf '%s\n' "$t"
+}
+
+# updater_snapshot_check DIR SCRIPT [ARGS...] -- updater_self_check for such a
+# copy: when master is newer, offer to replace DIR with it (the old copy stays
+# beside it as DIR.previous) and start SCRIPT again.
+# RAVEN_UPDATER_SELF_UPDATE=1 does it without asking.
+updater_snapshot_check() {
+  local dir=$1 script=$2 tty=${UPDATER_TTY:-/dev/tty} new ans=n
+  shift 2
+  if as_root test -L "$RAVEN_HOME/venv" && ! as_root test -d "$RAVEN_HOME/c4raven-server/.git"; then
+    ok "this updater came with the offline download; a newer download brings a newer one"
+    return 0
+  fi
+  new=$(mktemp -d)
+  if ! (set -o pipefail; curl -fsSL --connect-timeout 10 --max-time 120 "$UPDATER_TARBALL" 2>/dev/null \
+        | tar -xz --no-same-owner --strip-components=1 -C "$new" 2>/dev/null) || [ ! -f "$new/update.sh" ]; then
+    rm -rf "$new"
+    ok "could not check whether this updater is current (GitHub is not reachable)"
+    return 0
+  fi
+  if [ "$(snapshot_time "$new")" -le "$(snapshot_time "$dir")" ]; then
+    rm -rf "$new"
+    ok "this updater is current"
+    return 0
+  fi
+  if [ "${RAVEN_UPDATER_SELF_UPDATE:-0}" = 1 ]; then
+    ans=y
+  elif { : < "$tty"; } 2>/dev/null; then
+    printf '    There is a newer updater, with fixes this one lacks.\n    Get it and start again? [Y/n] '
+    read -r ans < "$tty" || ans=n
+  fi
+  case "$ans" in
+    ""|y|Y|yes|Yes|YES)
+      chmod -R u=rwX,go=rX "$new"
+      # A copy made here first, so the swap itself is two renames.
+      if as_root rm -rf "$dir.new" "$dir.previous" && as_root cp -r "$new" "$dir.new" \
+         && as_root chown -R --reference="$dir" "$dir.new" \
+         && as_root mv "$dir" "$dir.previous" && as_root mv "$dir.new" "$dir"; then
+        rm -rf "$new"
+        printf '    Updated the updater (old copy: %s); starting again.\n' "$dir.previous"
+        export RAVEN_UPDATER_SELF_CHECK=0
+        exec bash "$script" "$@"
+      fi
+      [ -d "$dir" ] || as_root mv "$dir.previous" "$dir"
+      warn "could not replace $dir with the newer updater; carrying on with this one" ;;
+    *)
+      warn "there is a newer updater, with fixes this one lacks. To get it, run this again and answer y, or set RAVEN_UPDATER_SELF_UPDATE=1" ;;
+  esac
+  rm -rf "$new"
+  return 0
+}
+
 updater_behind() {
   local dir=$1
   git -C "$dir" rev-parse --abbrev-ref '@{u}' >/dev/null 2>&1 || return 1
@@ -236,8 +327,12 @@ updater_self_check() {
   local dir=$1 script=$2 n ans tty=${UPDATER_TTY:-/dev/tty}
   shift 2
   [ "${RAVEN_UPDATER_SELF_CHECK:-1}" = 1 ] || return 0
+  if [ ! -e "$dir/.git" ]; then
+    updater_snapshot_check "$dir" "$script" "$@"
+    return 0
+  fi
   if ! n=$(updater_behind "$dir"); then
-    ok "could not check whether this updater is current (offline, or not a git checkout)"
+    ok "could not check whether this updater is current (offline, or no upstream branch)"
     return 0
   fi
   if ! [ "$n" -gt 0 ] 2>/dev/null; then

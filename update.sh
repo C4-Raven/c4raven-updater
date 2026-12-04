@@ -176,11 +176,9 @@ if [[ "$LAYOUT" == offline ]]; then
     fedhub_section offline
     echo
     print_summary
-    cat <<EOF
-
-To update the code itself, run install.sh from a newer
-c4raven-server-offline bundle (or: sudo apt install ./c4raven-server_<version>_<arch>.deb).
-EOF
+    echo
+    echo "To update the code itself, run install.sh from a newer"
+    echo "c4raven-server-offline download."
     exit 0
 fi
 
@@ -335,12 +333,11 @@ if [[ "$SKIP_UI" != 1 ]]; then
     if [[ "$FORCE_UI_BUILD" != 1 && "$DEPLOYED_UI" == "$NEW_UI_COMMIT" ]] && as_root test -f "$UI_DEPLOY_DIR/index.html"; then
         ok "UI $NEW_UI_COMMIT already built and deployed (FORCE_UI_BUILD=1 to rebuild)"
     else
-        as_app_sh 'command -v corepack' >/dev/null 2>&1 \
-            || die "corepack not found (needed for the yarn version c4raven-ui pins). Install Node 22 with corepack, or: sudo npm install -g corepack"
+        ui_build_tools "$APP_OWNER"
         log "Building UI $NEW_UI_COMMIT"
-        retry as_app_sh "cd $(printf '%q' "$UI_SRC_DIR") && COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack yarn install --immutable" \
+        retry as_app_sh "cd $(printf '%q' "$UI_SRC_DIR") && COREPACK_ENABLE_DOWNLOAD_PROMPT=0 $(printf '%q' "$COREPACK") yarn install --immutable" \
             || die "yarn install failed after retries (output above). The old UI is still deployed."
-        if ! as_app_sh "cd $(printf '%q' "$UI_SRC_DIR") && COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack yarn build"; then
+        if ! as_app_sh "cd $(printf '%q' "$UI_SRC_DIR") && COREPACK_ENABLE_DOWNLOAD_PROMPT=0 $(printf '%q' "$COREPACK") yarn build"; then
             free -h 2>/dev/null || true
             die "The UI build failed (output above); the old UI is still deployed. If it was killed, the machine is short of memory: add 2 GB of swap and re-run."
         fi
