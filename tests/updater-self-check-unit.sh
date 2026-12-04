@@ -84,11 +84,48 @@ git -C "$T/updater" remote set-url origin "$T/missing.git"
 upstream_commit two
 out=$(run UPDATER_TTY="$T/no-tty")
 check "upstream unreachable: says it couldn't check and carries on" bash -c 'grep -q "could not check" <<< "$1" && grep -q "carried on" <<< "$1" && ! grep -q "warn" <<< "$1"' _ "$out"
-mkdir -p "$T/plain"
-out=$(env bash -c '. "$1/lib/common.sh"; updater_self_check "$2" "$2/x"; echo "carried on"' _ "$REPO" "$T/plain" 2>&1)
-check "not a git checkout: carries on" grep -q "carried on" <<< "$out"
 out=$(run RAVEN_UPDATER_SELF_CHECK=0)
 check "RAVEN_UPDATER_SELF_CHECK=0: skipped silently" test "$out" = "carried on"
+
+echo "== a copy that is not a git checkout (the Rocky 9 downloads install one)"
+# copy DATE: the installed copy, and a GitHub-style archive packed from DATE+50.
+copy() {
+  rm -rf "$T/updater" "$T/updater.previous" "$T/repo-master" "${T:?}/home"
+  mkdir -p "$T/updater" "$T/repo-master" "$T/home/c4raven-server/.git"
+  printf '#!/bin/bash\necho "rerun args=$* check=${RAVEN_UPDATER_SELF_CHECK:-} $(cat "$(dirname "$0")/which")"\n' \
+    | tee "$T/updater/script.sh" "$T/repo-master/script.sh" >/dev/null
+  touch "$T/repo-master/update.sh"
+  echo old > "$T/updater/which"; echo new > "$T/repo-master/which"
+  echo "$1 abc" > "$T/updater/SNAPSHOT"; echo "150 def" > "$T/repo-master/SNAPSHOT"
+  tar -czf "$T/master.tar.gz" -C "$T" repo-master
+}
+srun() { run RAVEN_HOME="$T/home" UPDATER_TARBALL="file://$T/master.tar.gz" "$@"; }
+copy 100
+out=$(srun UPDATER_TTY="$T/no-tty")
+check "older, no terminal: warns, carries on, changes nothing" bash -c 'grep -q "there is a newer updater" <<< "$1" && grep -q "carried on" <<< "$1" && [ "$(cat "$2/which")" = old ]' _ "$out" "$T/updater"
+echo > "$T/answer"
+out=$(srun UPDATER_TTY="$T/answer")
+check "older, Enter: replaced and started again with its arguments" grep -q "rerun args=a b check=0 new" <<< "$out"
+check "  ... the old copy is kept" test "$(cat "$T/updater.previous/which")" = old
+copy 100
+out=$(srun UPDATER_TTY="$T/no-tty" RAVEN_UPDATER_SELF_UPDATE=1)
+check "RAVEN_UPDATER_SELF_UPDATE=1: replaced without asking" grep -q "check=0 new" <<< "$out"
+copy 150
+out=$(srun UPDATER_TTY="$T/answer")
+check "same commit: current" bash -c 'grep -q "this updater is current" <<< "$1" && grep -q "carried on" <<< "$1"' _ "$out"
+copy 200
+out=$(srun UPDATER_TTY="$T/answer")
+check "newer than master: never replaced by an older one" test "$(cat "$T/updater/which")" = old
+copy '$Format:%ct'
+out=$(srun UPDATER_TTY="$T/answer")
+check "copied by hand, date not filled in: offered the newer one" grep -q "check=0 new" <<< "$out"
+copy 100
+out=$(srun UPDATER_TTY="$T/answer" UPDATER_TARBALL="file://$T/missing.tar.gz")
+check "GitHub unreachable: says so and carries on" bash -c 'grep -q "could not check" <<< "$1" && grep -q "carried on" <<< "$1"' _ "$out"
+rm -rf "$T/home/c4raven-server"; ln -s x "$T/home/venv"
+out=$(srun UPDATER_TTY="$T/answer")
+check "offline install: no download, says a newer bundle brings a newer one" bash -c 'grep -q "offline download" <<< "$1" && grep -q "carried on" <<< "$1"' _ "$out"
+check "SNAPSHOT is stamped when git packs it" bash -c 'cd "$1" && grep -q "export-subst" .gitattributes && grep -q "Format:%ct" SNAPSHOT' _ "$REPO"
 
 echo "== wiring"
 l_check=$(grep -n 'updater_self_check "\$HERE" "\$HERE/update.sh" "\$@"' "$REPO/update.sh" | head -n 1 | cut -d: -f1)

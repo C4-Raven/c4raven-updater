@@ -231,3 +231,11 @@ sudo tail -n 400 "$DATA/logs/raven.log" 2>/dev/null | grep -iE 'error|exception|
 
 h "Recent nginx errors"
 sudo tail -n 30 /var/log/nginx/error.log 2>/dev/null
+
+# Rocky/RHEL: what SELinux refused in the last 10 minutes, and whether nginx may
+# bind Raven's own ports.
+if command -v ausearch >/dev/null 2>&1; then
+  h "SELinux denials (last 10 minutes)"
+  sudo ausearch -m AVC -ts recent 2>/dev/null | grep '^type=AVC' | tail -15 || true
+  echo "nginx may bind: $(sudo semanage port -l 2>/dev/null | awk '$1 == "http_port_t"' | tr -s ' ')"
+fi

@@ -131,6 +131,22 @@ as Federation Hub. To pull it yourself:
 cd ~/c4raven-updater && git pull --ff-only && ./update.sh
 ```
 
+### Rocky 9 downloads
+
+The Rocky 9 downloads install the updater in `/usr/local/lib/c4raven-updater`,
+which is not a git checkout, so there is nothing to `git pull`. Run it as your
+normal user:
+
+```
+c4raven-update
+```
+
+With `sudo`, write the full path: `sudo /usr/local/sbin/c4raven-update`. When
+GitHub has a newer updater it offers to replace itself first and keeps the old
+copy as `/usr/local/lib/c4raven-updater.previous`. `RAVEN_UPDATER_SELF_UPDATE=1`
+does that without asking. On an offline install, the next offline download
+brings the newer updater.
+
 ### Docker
 
 Both scripts work in a container whose PID 1 is systemd, such as
