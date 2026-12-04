@@ -147,8 +147,9 @@ ui_build_tools() {
   local node_ok='node -e "const [a, b] = process.versions.node.split(\".\").map(Number); process.exit((a === 20 && b >= 19) || (a === 22 && b >= 12) || a >= 23 ? 0 : 1)"'
   if ! as_user_sh "$owner" "$node_ok" >/dev/null 2>&1; then
     if [ "$DISTRO_FAMILY" = rhel ]; then
-      retry as_root dnf -y -q module switch-to nodejs:22 && pkg_install nodejs npm \
-        || die "Could not install Node.js 22 (output above), which the web UI build needs. The old UI is still deployed."
+      if ! retry as_root dnf -y -q module switch-to nodejs:22 || ! pkg_install nodejs npm; then
+        die "Could not install Node.js 22 (output above), which the web UI build needs. The old UI is still deployed."
+      fi
       fixed "installed Node.js 22 (module stream nodejs:22)"
     else
       die "The web UI build needs Node.js 22 (or 20.19+); $owner has $(as_user_sh "$owner" 'node --version' 2>/dev/null || echo none). Install it from https://deb.nodesource.com and re-run. The old UI is still deployed."

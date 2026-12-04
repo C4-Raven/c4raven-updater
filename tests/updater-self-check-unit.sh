@@ -90,7 +90,7 @@ check "RAVEN_UPDATER_SELF_CHECK=0: skipped silently" test "$out" = "carried on"
 echo "== a copy that is not a git checkout (the Rocky 9 downloads install one)"
 # copy DATE: the installed copy, and a GitHub-style archive packed from DATE+50.
 copy() {
-  rm -rf "$T/updater" "$T/updater.previous" "$T/repo-master" "$T/home"
+  rm -rf "$T/updater" "$T/updater.previous" "$T/repo-master" "${T:?}/home"
   mkdir -p "$T/updater" "$T/repo-master" "$T/home/c4raven-server/.git"
   printf '#!/bin/bash\necho "rerun args=$* check=${RAVEN_UPDATER_SELF_CHECK:-} $(cat "$(dirname "$0")/which")"\n' \
     | tee "$T/updater/script.sh" "$T/repo-master/script.sh" >/dev/null

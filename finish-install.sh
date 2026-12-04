@@ -81,6 +81,7 @@ el_setup() {
       || retry curl -fsSL "$SETUP_REPO_RAW/lib/distro.sh" -o "$EL_SHIM" \
       || { rm -f "$EL_SHIM"; EL_SHIM=""; warn "could not fetch lib/distro.sh from $SETUP_REPO_RAW; some Rocky/RHEL settings were not checked"; return 0; }
   fi
+  # shellcheck disable=SC2016  # expanded by the inner shell
   as_root env WEBROOT="$WEBROOT" DATA_DIR="$DATA_DIR" APP_HOME="$APP_HOME" \
     bash -c '. "$0"; detect_distro || true; '"$1" "$EL_SHIM"
 }
@@ -353,6 +354,7 @@ done
 # backend, bind our ports or read the certificates without it) and firewalld.
 # The ports are install.sh's list.
 nginx_conf_was="$(as_root cksum "$NGINX_CONF")"
+# shellcheck disable=SC2016  # expanded by the inner shell
 el_setup 'nginx_disable_default_site
   selinux_fixup; selinux_label_like_opt "$(dirname "$APP_HOME")"; selinux_fix_certs "$DATA_DIR/ca"' || true
 [[ "$(as_root cksum "$NGINX_CONF")" == "$nginx_conf_was" ]] || { NGINX_CHANGED=1; fixed "disabled the distro's default nginx site"; }
