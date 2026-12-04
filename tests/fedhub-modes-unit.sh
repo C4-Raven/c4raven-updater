@@ -41,6 +41,12 @@ new_env() {
   export APT_SOURCES_DIR=$T/etc/apt KEYRING_DIR=$T/keyrings YUM_REPOS_DIR=$T/etc/yum.repos.d
   export FEDHUB_MONGOD_BIN=fake-mongod FEDHUB_MONGOSH_BIN=fake-mongosh FEDHUB_WAIT_SECS=4 FEDHUB_MONGO_WAIT_SECS=2
   export FEDHUB_TTY=$T/no-tty FEDHUB_ARCH=amd64
+  unset RAVEN_FEDHUB_ENGINE RAVEN_FEDHUB_IMAGES RAVEN_OFFLINE_INSTALL
+  export FEDHUB_MONGO44_BASE=$T/var/lib/fedhub-mongodb44 FEDHUB_MONGO_DATA=$T/var/lib/mongodb
+  mkdir -p "$ST/podman/images" "$ST/podman/networks" "$ST/podman/containers" "$T/podman-helpers"
+  touch "$T/podman-helpers/aardvark-dns"; chmod +x "$T/podman-helpers/aardvark-dns"
+  export FH_PODMAN_HELPERS=$T/podman-helpers
+  set_cpu avx
   export RAVEN_USER=$ME RAVEN_HOME=$T/raven RAVEN_ASSUME_SYSTEMD=1 NO_COLOR=1 RETRY_ATTEMPTS=1
   export OS_RELEASE=$T/os-release
   write_shims
@@ -52,6 +58,14 @@ new_env() {
 set_os() {  # set_os ID CODENAME [ID_LIKE]
   printf 'ID=%s\nVERSION_CODENAME=%s\nID_LIKE="%s"\n' "$1" "$2" "${3:-}" > "$OS_RELEASE"
 }
+
+set_cpu() {  # set_cpu avx|no-avx
+  export FH_CPUINFO=$T/cpuinfo FH_KERNEL_RELEASE=6.8.0-50-generic FH_VERSION_SIGNATURE=$T/no-version-signature
+  if [ "$1" = avx ]; then printf 'flags\t\t: fpu sse2 avx avx2\n'; else printf 'flags\t\t: fpu sse2 sse4_2\n'; fi > "$FH_CPUINFO"
+}
+# Only podman, or both engines (the podman stub is the docker one; it goes by its name).
+use_podman() { mv "$S/docker" "$S/podman"; }
+add_podman() { cp "$S/docker" "$S/podman"; }
 
 make_raven() {
   local r=$RAVEN_HOME
@@ -130,7 +144,8 @@ make_zip() {  # make_zip PATH VERSION
   local src=$T/zipsrc/fedhub-docker-$2
   rm -rf "$T/zipsrc"; mkdir -p "$src/docker" "$src/tak"
   echo "$2" > "$src/tak/version.txt"
-  echo "FROM scratch" > "$src/docker/Dockerfile.fedhub"; echo "FROM scratch" > "$src/docker/Dockerfile.fedhub-db"
+  printf 'FROM eclipse-temurin:17-jammy\nRUN apt update && \\\n\tapt-get install -y vim\nENTRYPOINT ["x"]\n' > "$src/docker/Dockerfile.fedhub"
+  printf 'FROM mongo:6.0\nRUN mkdir -p /var/lib/mongodb\n' > "$src/docker/Dockerfile.fedhub-db"
   make_fh_tree "$src/tak/federation-hub" 1
   mkdir -p "$(dirname "$1")"
   (cd "$T/zipsrc" && python3 -I -c 'import shutil, sys; shutil.make_archive(sys.argv[1][:-4], "zip", ".", sys.argv[2])' "$1" "fedhub-docker-$2")
@@ -264,8 +279,8 @@ EOF
   # container stops at once unless its CA exists.
   cat > "$S/docker" <<'EOF'
 #!/bin/bash
-D=$ST/docker
-echo "docker $*" >> "$L/docker"
+E=${0##*/}; D=$ST/$E
+echo "$E $*" >> "$L/$E"
 ver() { local n=${1#c4raven-}; n=${n#fedhub-certs-}; n=${n#fedhub-db-}; printf '%s' "${n#fedhub-}"; }
 map() { printf '%s' "$FEDHUB_DOCKER_BASE/$(ver "$1")/tak"; }
 state() {  # state NAME -> true|false
@@ -275,21 +290,35 @@ state() {  # state NAME -> true|false
   echo true
 }
 case "$1" in
-  --version) echo "Docker version 26.1.0" ;;
-  info) exit 0 ;;
+  --version) [ "$E" = podman ] && echo "podman version $(cat "$ST/podman-version" 2>/dev/null || echo 5.4.0)" || echo "Docker version 26.1.0" ;;
+  info) [ ! -e "$ST/$E-down" ] ;;
+  pull) touch "$D/images/${2//\//_}" ;;
+  load) f=${3##*/}; touch "$D/images/$(sed 's/_\([^_]*\)\.tar$/:\1/' <<< "$f")" ;;
+  rename) mv "$D/containers/$2" "$D/containers/$3" ;;
+  stop) echo false > "$D/containers/$2" ;;
   ps) for f in "$D"/containers/*; do [ -e "$f" ] && basename "$f"; done; exit 0 ;;
   network) case "$2" in inspect) [ -e "$D/networks/$3" ] ;; create) touch "$D/networks/$3" ;; esac ;;
-  image) [ -e "$D/images/$3" ] ;;
+  image) [ -e "$D/images/${3//\//_}" ] ;;
   container) n=${!#}; [ -e "$D/containers/$n" ] || exit 1
+    case "$4" in *Labels*) grep -q -- "c4raven.mongo=4.4 .*--name $n " "$L/$E" && echo 4.4; exit 0 ;; esac
     [ "$3" = -f ] && cat "$D/containers/$n"; exit 0 ;;
-  build) shift; while [ "$#" -gt 0 ]; do [ "$1" = -t ] && touch "$D/images/$2"; shift; done ;;
+  build) shift; while [ "$#" -gt 0 ]; do [ "$1" = -t ] && touch "$D/images/${2//\//_}"; shift; done ;;
   run) n=""; shift; while [ "$#" -gt 0 ]; do [ "$1" = --name ] && n=$2; shift; done
+       case " $* $(tail -n 1 "$L/$E")" in *c4raven.mongo=4.4*) mkdir -p "$FEDHUB_MONGO44_BASE/db"; touch "$FEDHUB_MONGO44_BASE/db/WiredTiger" ;; esac
        state "$n" > "$D/containers/$n"; echo id ;;
   start) state "$2" > "$D/containers/$2" ;;
   rm) shift; for a in "$@"; do [ "$a" = -f ] && continue; [ -e "$D/containers/$a" ] && echo "$a" >> "$L/docker-rm"; rm -f "$D/containers/$a"; done ;;
   restart) echo restarted >> "$L/docker-restarts" ;;
   logs) echo "(container log)" ;;
   exec)
+    if [ "$2" = -i ]; then   # exec -i NAME mongo ...: MongoDB 4.4's shell, the script on stdin
+      [ "$(cat "$D/containers/$3" 2>/dev/null)" = true ] && [ "$4" = mongo ] || exit 1
+      pw=$(sed -nE 's/^var u = "martiuser", p = "([^"]*)".*/\1/p')
+      [ -e "$ST/mongo44-user" ] || printf '%s' "$pw" > "$ST/mongo44-user"
+      [ "$(cat "$ST/mongo44-user")" = "$pw" ] || exit 2
+      exit 0
+    fi
+    [ "$3" = getent ] && { [ ! -e "$ST/no-dns" ]; exit; }
     n=$2; shift 2; [ "$(cat "$D/containers/$n" 2>/dev/null)" = true ] || exit 1
     m=$(map "$n")
     if [ "$1" = java ]; then FH_AUTH_HOME=$m/federation-hub java "$2" "$3" "${4//\/opt\/tak/$m}"; exit; fi
@@ -425,14 +454,107 @@ test_docker_check_needs_running() {
   run_fh --check; expect_rc 3 "--check: DB container stopped -> not installed"
 }
 
-test_docker_snap_refused() {
+test_docker_snap() {
   touch "$ST/snap-docker"
-  docker_install "$V2"; expect_rc 1 "snap Docker refused"
+  docker_install "$V2"; expect_rc 1 "snap Docker, no usable podman: stops"
   check "  ... says why and what to do" bash -c 'grep -q "snap package" <<< "$1" && grep -q "snap remove docker" <<< "$1"' _ "$OUT"
   check "  ... nothing unpacked" test ! -e "$FEDHUB_DOCKER_BASE/$V2"
   (load_libs; PATH=$T/snapbin:$PATH; mkdir -p "$T/snapbin"; rm -f "$ST/snap-docker"
    printf '#!/bin/sh\n' > "$T/snapbin/docker"; chmod +x "$T/snapbin/docker"
    fh_docker_is_snap) && fail_ "a docker outside /snap with no snap is not snap" || ok_ "a docker outside /snap with no snap is not snap"
+  add_podman; touch "$ST/snap-docker"; : > "$L/docker"
+  docker_install "$V2"; expect_rc 0 "snap Docker beside podman: podman is used"
+  check "  ... not Docker" bash -c '! grep -qE "^docker (run|build)" "$1"' _ "$L/docker"
+}
+
+# ---- podman ------------------------------------------------------------------------------
+test_podman_e2e() {
+  set_os rocky 9 "rhel centos fedora"; use_podman
+  docker_install "$V2"; expect_rc 0 "install with podman on Rocky 9"
+  local f=$FEDHUB_DOCKER_BASE/$V2/docker u=$SYSTEMD_DIR/fedhub-containers.service
+  check "nothing installed or replaced (no docker-ce)" bash -c '! grep -qs docker "$1"' _ "$L/dnf"
+  check "base images by their full names" bash -c 'grep -qx "FROM docker.io/library/mongo:6.0" "$1/Dockerfile.fedhub-db.podman" && grep -qx "FROM docker.io/library/eclipse-temurin:17-jammy" "$1/Dockerfile.fedhub.podman"' _ "$f"
+  check "the release's Dockerfile untouched" grep -qx "FROM mongo:6.0" "$f/Dockerfile.fedhub-db"
+  check "online: package steps kept" grep -q "apt-get install" "$f/Dockerfile.fedhub.podman"
+  check "local images as localhost/..." grep -q "run .*localhost/fedhub:$V2\$" "$L/podman"
+  check "SELinux labels on the mounts" grep -q -- "-v $FEDHUB_DOCKER_BASE/$V2/tak:/opt/tak:z" "$L/podman"
+  check "database by name on the hub's network" grep -q -- "--network fedhub-$V2 --network-alias hub-db --name fedhub-db-$V2" "$L/podman"
+  check "boot unit: database first, then the hub" test "$(grep -oE 'start fedhub.*' "$u" | tr '\n' ' ')" = "start fedhub-db-$V2 start fedhub-$V2 "
+  check "  ... enabled" test -e "$ST/enabled/fedhub-containers"
+  run_fh --check; expect_rc 0 "--check"
+  run_fh; expect_rc 0 "re-run"; check "re-run: nothing fixed" lacks "fixed:"
+  docker_install "$V1"; expect_rc 1 "another release is refused"
+  check "  ... with the podman command" has "sudo podman rm -f"
+}
+
+test_podman_docker_emulation() {
+  set_os rocky 9 "rhel centos fedora"; use_podman
+  printf '#!/bin/sh\nexec podman "$@"\n' > "$S/docker"; chmod +x "$S/docker"
+  docker_install "$V2"; expect_rc 0 "podman-docker installed: podman is used"
+  check "  ... by its own name" has "podman present"
+}
+
+test_engine_choice() {
+  local e
+  e() { (load_libs; MODE=${1:-docker}; fh_engine_detect; echo "$FH_ENGINE"); }
+  check "only docker" test "$(e)" = docker
+  add_podman
+  check "both, docker running: docker" test "$(e)" = docker
+  touch "$ST/docker-down"; check "both, docker stopped: podman" test "$(e)" = podman
+  echo true > "$ST/docker/containers/fedhub-$V2"
+  check "both, the hub's containers in docker: docker" test "$(e)" = docker
+  rm "$ST/docker/containers/"* "$ST/docker-down"; echo true > "$ST/podman/containers/fedhub-$V2"
+  check "both, the hub's containers in podman: podman" test "$(e)" = podman
+  check "RAVEN_FEDHUB_ENGINE wins" test "$(RAVEN_FEDHUB_ENGINE=docker e)" = docker
+  rm "$S/docker"; echo 3.4.4 > "$ST/podman-version"
+  check "podman 3 can't run the Docker release" test -z "$(e)"
+  check "  ... but can run the .deb hub's database" test "$(e deb)" = podman
+}
+
+test_podman_offline_images() {
+  set_os rocky 9 "rhel centos fedora"; use_podman
+  export RAVEN_OFFLINE_INSTALL=1 RAVEN_FEDHUB_IMAGES=$T/images; mkdir -p "$T/images"
+  touch "$T/images/docker.io_library_mongo_6.0.tar"
+  docker_install "$V2"; expect_rc 1 "a base image missing from the bundle: stops"
+  check "  ... names it" has "docker.io/library/eclipse-temurin:17-jammy"
+  touch "$T/images/docker.io_library_eclipse-temurin_17-jammy.tar"
+  docker_install "$V2"; expect_rc 0 "all base images in the bundle: installs"
+  check "  ... no package steps" bash -c '! grep -q apt "$1"' _ "$FEDHUB_DOCKER_BASE/$V2/docker/Dockerfile.fedhub.podman"
+  check "  ... nothing pulled" bash -c '! grep -q "^podman pull" "$1"' _ "$L/podman"
+}
+
+# ---- no AVX: MongoDB 4.4 -------------------------------------------------------------------
+no_avx_release() {  # no_avx_release ENGINE
+  local b c
+  set_cpu no-avx
+  docker_install "$V2"; expect_rc 0 "no AVX, $1: installs"
+  b=$(fhd "$V2")/configs/federation-hub-broker.yml
+  check "  ... says MongoDB 4.4, plainly" has "no longer gets security fixes"
+  check "  ... mongo:4.4 with a password, on the hub's network only" bash -c 'grep -- "c4raven.mongo=4.4" "$1" | grep -- "--network-alias hub-db" | grep -v -- " -p " | grep -q "mongo:4.4 mongod --auth"' _ "$L/$1"
+  check "  ... the release's MongoDB image is not built" bash -c '! grep -q "build .*fedhub-db" "$1"' _ "$L/$1"
+  check "  ... its own folder; the release's is not created" bash -c 'grep -q -- "-v $FEDHUB_MONGO44_BASE/db:/data/db:z" "$1" && [ ! -e "$FEDHUB_DOCKER_DB_DIR" ]' _ "$L/$1"
+  check "  ... the hub's user logs in" test "$(yget "$b" dbPassword)" = "$(cat "$ST/mongo44-user")"
+  check "  ... password not on a command line or in the output" bash -c '! grep -qF "$1" "$2" && ! grep -qF "$1" <<< "$3"' _ "$(cat "$ST/mongo44-user")" "$L/$1" "$OUT"
+  run_fh; expect_rc 0 "re-run"; check "re-run: nothing fixed" lacks "fixed:"
+  set_cpu avx; c=$(grep -c "^$1 run" "$L/$1")
+  run_fh; expect_rc 0 "the machine gets a CPU with AVX: re-run"
+  check "  ... still MongoDB 4.4, same container and data" bash -c '[ "$(grep -c "^$1 run" "$2")" = "$3" ] && ! grep -q "build .*fedhub-db" "$2"' _ "$1" "$L/$1" "$c"
+  check "  ... nothing changed" lacks "fixed:"
+}
+test_docker_no_avx() { no_avx_release docker; }
+test_podman_no_avx() { set_os rocky 9 "rhel centos fedora"; use_podman; no_avx_release podman; }
+
+test_docker_lost_avx() {
+  docker_install "$V2"; expect_rc 0 "install with AVX"
+  touch "$FEDHUB_DOCKER_DB_DIR/WiredTiger"; set_cpu no-avx
+  run_fh; expect_rc 0 "moved to a CPU without AVX: re-run"
+  check "  ... says the old database stays as it is" has "holds a database from a newer MongoDB"
+  check "  ... old container kept under another name" bash -c 'ls "$1"/old-fedhub-db-* >/dev/null' _ "$ST/docker/containers"
+  check "  ... 4.4 never gets the old folder" bash -c '! grep "mongo:4.4" "$1" | grep -q "$FEDHUB_DOCKER_DB_DIR"' _ "$L/docker"
+  check "  ... and takes its place" test "$(cat "$ST/docker/containers/fedhub-db-$V2")" = true
+  mv "$FEDHUB_MONGO44_BASE" "$T/moved"; set_cpu avx
+  run_fh; expect_rc 0 "AVX again and the 4.4 folder moved away: re-run"
+  check "  ... the release's own MongoDB on its own folder" bash -c 'tail -n 60 "$1" | grep -q "run .*-v $FEDHUB_DOCKER_DB_DIR:/var/lib/mongodb:z"' _ "$L/docker"
 }
 
 # ---- .deb --------------------------------------------------------------------------------
@@ -596,6 +718,40 @@ test_deb_custom_unit_kept() {
   check "  ... left exactly as it was" cmp -s "$u" "$T/custom"
 }
 
+test_deb_no_avx() {
+  set_cpu no-avx; add_podman; touch "$ST/docker-down"
+  deb_install; expect_rc 0 "no AVX, .deb hub: installs"
+  local u=$SYSTEMD_DIR/federation-hub.service b=$FEDHUB_ROOT/configs/federation-hub-broker.yml n
+  check "  ... no mongodb-org" bash -c '! grep -q mongodb-org "$1"' _ "$L/apt"
+  check "  ... MongoDB 4.4 on 127.0.0.1 only, with a password" grep -q -- "--network host --name fedhub-mongodb .*mongo:4.4 mongod --auth --quiet --bind_ip 127.0.0.1 --port 27117" "$L/podman"
+  check "  ... the hub is pointed at it" test "$(yget "$b" dbHost):$(yget "$b" dbPort)" = 127.0.0.1:27117
+  check "  ... and its user logs in" test "$(yget "$b" dbPassword)" = "$(cat "$ST/mongo44-user")"
+  check "  ... starts at boot" bash -c 'grep -q "ExecStart=.*podman start fedhub-mongodb" "$1/fedhub-mongodb.service" && [ -e "$2/enabled/fedhub-mongodb" ]' _ "$SYSTEMD_DIR" "$ST"
+  check "  ... before the hub, which does not need mongod" bash -c 'grep -q "^Wants=fedhub-mongodb.service" "$1" && grep -q "^After=.* fedhub-mongodb.service" "$1" && grep -q "^ExecStartPre=.*/dev/tcp/127.0.0.1/27117" "$1" && ! grep -q "[^-]mongod.service" "$1"' _ "$u"
+  run_fh; expect_rc 0 "re-run"; check "re-run: nothing fixed" lacks "fixed:"
+  set_cpu avx; run_fh; expect_rc 0 "AVX now: re-run"
+  check "  ... keeps its database" bash -c '! grep -q mongodb-org "$1"' _ "$L/apt"
+  check "  ... nothing changed" lacks "fixed:"
+  mv "$FEDHUB_MONGO44_BASE" "$T/moved"
+  run_fh; expect_rc 0 "the 4.4 folder moved away: the packaged MongoDB"
+  check "  ... installed" grep -q mongodb-org "$L/apt"
+  check "  ... the hub points at it" test "$(yget "$b" dbHost):$(yget "$b" dbPort)" = localhost:27017
+  check "  ... the unit too" bash -c 'grep -qx "Requires=mongod.service" "$1" && ! grep -q "fedhub-mongodb\|ExecStartPre" "$1"' _ "$u"
+}
+
+test_deb_no_avx_running_mongod() {
+  set_cpu no-avx; printf '#!/bin/sh\nexit 0\n' > "$S/fake-mongod"; chmod +x "$S/fake-mongod"
+  touch "$ST/active/mongod"
+  deb_install; expect_rc 0 "no AVX but a mongod that runs: used as it is"
+  check "  ... no container" test ! -e "$L/docker"
+}
+
+test_deb_no_avx_wrong_password() {
+  set_cpu no-avx; printf other > "$ST/mongo44-user"
+  deb_install; expect_rc 1 "4.4 refuses the hub's user: stops"
+  check "  ... explains" has "refuses the user"
+}
+
 test_repair_unit_needs_deb() {
   run_fh --repair-unit; expect_rc 1 "--repair-unit with no .deb install"
   check "  ... says it is for .deb installs" has "for .deb installs"
@@ -609,7 +765,17 @@ t docker_fresh_pw        test_docker_fresh_random_password
 t docker_port_first      test_docker_port_check_first
 t docker_certs_offline   test_docker_certs_when_hub_exits
 t docker_check_running   test_docker_check_needs_running
-t docker_snap            test_docker_snap_refused
+t docker_snap            test_docker_snap
+t docker_no_avx          test_docker_no_avx
+t docker_lost_avx        test_docker_lost_avx
+t podman_e2e             test_podman_e2e
+t podman_emulation       test_podman_docker_emulation
+t podman_offline         test_podman_offline_images
+t podman_no_avx          test_podman_no_avx
+t engine_choice          test_engine_choice
+t deb_no_avx             test_deb_no_avx
+t deb_no_avx_mongod      test_deb_no_avx_running_mongod
+t deb_no_avx_password    test_deb_no_avx_wrong_password
 t deb_trixie_java        test_deb_trixie_no_java17
 t deb_debian_arm64       test_deb_debian_arm64
 t deb_ubuntu_arm64       test_deb_ubuntu_arm64

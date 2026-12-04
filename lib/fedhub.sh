@@ -10,6 +10,9 @@
 # install-fedhub.sh; `A && B || die` is the intended idiom throughout.
 # shellcheck disable=SC2034,SC2015
 
+# shellcheck source=lib/fedhub_engine.sh
+. "$(dirname "${BASH_SOURCE[0]}")/fedhub_engine.sh"
+
 # ---- settings -------------------------------------------------------------------
 FEDHUB_ROOT="${FEDHUB_ROOT:-/opt/tak/federation-hub}"            # the .deb's home
 FEDHUB_TAK_USER="${FEDHUB_TAK_USER:-tak}"                         # the .deb's service user
@@ -364,7 +367,7 @@ fh_cert_sh() {
   if [ "$MODE" = deb ]; then
     as_user_sh "$FEDHUB_TAK_USER" "cd $(fh_q "$FH_CERTS") && $pre && $1" </dev/null
   else
-    as_root docker exec "$FH_CONTAINER" bash -c "cd $FH_CONTAINER_HOME/certs && $pre && $1" </dev/null
+    fh_ctr exec "$FH_CONTAINER" bash -c "cd $FH_CONTAINER_HOME/certs && $pre && $1" </dev/null
   fi
 }
 
@@ -1060,6 +1063,8 @@ fh_firewall() {
       ok "firewalld already allows 9100-9102/tcp"
     elif as_root firewall-cmd --permanent --add-port=9100-9102/tcp >/dev/null && as_root firewall-cmd --reload >/dev/null; then
       fixed "firewalld: opened 9100-9102/tcp"
+      # The reload can drop podman's own forwarding rules: put them back.
+      if [ "${MODE:-}" = docker ] && [ "$FH_ENGINE" = podman ]; then as_root podman network reload --all >/dev/null 2>&1 || true; fi
     else
       warn "firewalld: opening 9100-9102/tcp failed; sudo firewall-cmd --permanent --add-port=9100-9102/tcp && sudo firewall-cmd --reload"
     fi

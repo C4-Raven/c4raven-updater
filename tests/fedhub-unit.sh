@@ -36,6 +36,9 @@ new_env() {
   export RAVEN_USER=$ME RAVEN_HOME=$T/raven RAVEN_ASSUME_SYSTEMD=1 NO_COLOR=1 RETRY_ATTEMPTS=1
   export OS_RELEASE=$T/os-release
   printf 'flags\t\t: fpu sse2 avx avx2\n' > "$T/cpuinfo"
+  unset RAVEN_FEDHUB_ENGINE RAVEN_FEDHUB_IMAGES RAVEN_OFFLINE_INSTALL
+  export FEDHUB_MONGO44_BASE=$T/var/lib/fedhub-mongodb44 FEDHUB_MONGO_DATA=$T/var/lib/mongodb FH_PODMAN_HELPERS=$T/podman-helpers
+  mkdir -p "$ST/docker/images/localhost" "$T/podman-helpers"; touch "$T/podman-helpers/aardvark-dns"; chmod +x "$T/podman-helpers/aardvark-dns"
   export FH_CPUINFO=$T/cpuinfo FH_KERNEL_RELEASE=6.8.0-50-generic FH_VERSION_SIGNATURE=$T/no-version-signature
   set_os ubuntu noble
   [ "$(command -v sudo)" = "$S/sudo" ] || { echo "sudo is not the stub; refusing to run"; exit 1; }
@@ -201,6 +204,7 @@ for a in "$@"; do
   case "$a" in
     /*.deb) . "$T/fixture.sh"; make_fh_tree "$FEDHUB_ROOT"; b=${a##*/}; v=${b#takserver-fed-hub_}; echo "${v%_all.deb}" > "$ST/pkg-version" ;;
     mongodb-org) printf '#!/bin/sh\nexit 0\n' > "$T/shims/fake-mongod"; chmod +x "$T/shims/fake-mongod" ;;
+    podman) ln -sf "$T/optbin/docker" "$T/shims/podman" ;;
   esac
 done
 exit 0
@@ -208,8 +212,7 @@ EOF
   cat > "$S/dnf" <<'EOF'
 #!/bin/bash
 echo "dnf $*" >> "$L/dnf"
-case " $* " in *" docker-ce "*) ln -sf "$T/optbin/docker" "$T/shims/docker" ;; esac
-case " $* " in *" config-manager "*) mkdir -p "$YUM_REPOS_DIR"; touch "$YUM_REPOS_DIR/docker-ce.repo" ;; esac
+case " $* " in *" podman "*) ln -sf "$T/optbin/docker" "$T/shims/podman" ;; esac
 exit 0
 EOF
   cat > "$S/java" <<'EOF'
@@ -268,6 +271,7 @@ case "$1" in
   restart) echo restarted >> "$L/docker-restarts" ;;
   logs) echo "(container log)" ;;
   exec)
+    [ "$2" = -i ] && { cat > /dev/null; exit 0; }   # MongoDB 4.4's shell
     n=$2; shift 2; [ "$(cat "$D/containers/$n" 2>/dev/null)" = true ] || exit 1
     m=$(map "$n")
     if [ "$1" = java ]; then FH_AUTH_HOME=$m/federation-hub java "$2" "$3" "${4//\/opt\/tak/$m}"; exit; fi
@@ -643,9 +647,9 @@ test_docker_rhel_e2e() {
   FEDHUB_TTY=$T/tty run_fh
   expect_rc 0 "Docker install on Rocky, found in Downloads, default host"
   dir=$FEDHUB_DOCKER_BASE/$v
-  check "docker-ce from Docker's RHEL repo" bash -c 'grep -q "config-manager --add-repo https://download.docker.com/linux/rhel/docker-ce.repo" "$1" && grep -q -- "--allowerasing docker-ce" "$1"' _ "$L/dnf"
+  check "podman from the distribution, nothing replaced" bash -c 'grep -q "install -y -q podman" "$1" && ! grep -qE "docker|allowerasing" "$1"' _ "$L/dnf"
   check "unpacked to /opt/fedhub-docker/<ver>" test -f "$dir/tak/version.txt"
-  check "network + both images" bash -c 'grep -q "network create fedhub-$1" "$2" && grep -q "build -t fedhub-db:$1" "$2" && grep -q "build -t fedhub:$1" "$2"' _ "$v" "$L/docker"
+  check "network + both images" bash -c 'grep -q "network create fedhub-$1" "$2" && grep -q "build -t localhost/fedhub-db:$1" "$2" && grep -q "build -t localhost/fedhub:$1" "$2"' _ "$v" "$L/docker"
   check "DB container: persistent dir, alias hub-db, 27017 NOT published, restart policy" bash -c 'l=$(grep "run .*--name fedhub-db-" "$1"); grep -q -- "--restart unless-stopped" <<< "$l" && grep -q -- "--network-alias hub-db" <<< "$l" && grep -q "$2:/var/lib/mongodb:z" <<< "$l" && ! grep -q 27017 <<< "$l"' _ "$L/docker" "$FEDHUB_DOCKER_DB_DIR"
   check "hub container publishes 9100-9102" bash -c 'l=$(grep "run .*--name fedhub-5" "$1"); grep -q -- "-p 9100:9100 -p 9101:9101 -p 9102:9102" <<< "$l" && grep -q -- "--restart unless-stopped" <<< "$l"' _ "$L/docker"
   local b=$dir/tak/federation-hub/configs/federation-hub-broker.yml
@@ -775,9 +779,11 @@ test_deb_no_dropin_old_kernel() {
 
 test_no_avx() {
   printf 'flags\t\t: fpu sse2 sse4_2\n' > "$FH_CPUINFO"
-  deb_install; expect_rc 1 "no AVX: refused"
+  deb_install; expect_rc 0 "no AVX: installs with MongoDB 4.4 in a container"
   check "  ... saying why" grep -q 'no AVX' <<< "$OUT"
-  check "  ... before installing anything" bash -c '! grep -q mongodb-org "$1/apt" 2>/dev/null' _ "$L"
+  check "  ... not MongoDB 8" bash -c '! grep -q mongodb-org "$1/apt" 2>/dev/null' _ "$L"
+  check "  ... podman installed for it" grep -q 'install -y -q podman' "$L/apt"
+  check "  ... mongo:4.4 started" grep -q 'mongo:4.4 mongod --auth' "$L/docker"
 }
 
 t skip                test_skip
