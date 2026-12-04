@@ -356,7 +356,7 @@ done
 nginx_conf_was="$(as_root cksum "$NGINX_CONF")"
 # shellcheck disable=SC2016  # expanded by the inner shell
 el_setup 'nginx_disable_default_site
-  selinux_fixup; selinux_label_like_opt "$(dirname "$APP_HOME")"; selinux_fix_certs "$DATA_DIR/ca"; selinux_fix_logs "$DATA_DIR/logs"' || true
+  selinux_fixup; selinux_label_like_opt "$(dirname "$APP_HOME")"; selinux_fix_certs "$DATA_DIR/ca"' || true
 [[ "$(as_root cksum "$NGINX_CONF")" == "$nginx_conf_was" ]] || { NGINX_CHANGED=1; fixed "disabled the distro's default nginx site"; }
 if ! as_root grep -qsi '^RAVEN_OPEN_FIREWALL=false' /etc/c4raven-server/setup.conf; then
   el_setup 'firewall_open 80/tcp 443/tcp 8080/tcp 8443/tcp 8446/tcp 8322/tcp 1936/tcp 8883/tcp \

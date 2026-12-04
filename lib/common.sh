@@ -546,6 +546,28 @@ with open(path, "w") as f:
 PY
 }
 
+# fix_log_label DIR -- Rocky/RHEL with SELinux: systemd itself opens the services'
+# log file, and may write var_log_t but not the usr_t of the rest of /opt (the
+# services stop with status=209/STDOUT). Where /crw is an alias of /opt, semanage
+# only takes the /opt spelling. RAVEN_SELINUX_FIXUP=false (environment or
+# setup.conf) leaves the labels alone.
+fix_log_label() {
+  local dir=$1 spec
+  command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled || return 0
+  [ "${RAVEN_SELINUX_FIXUP:-true}" != false ] || return 0
+  as_root grep -qsi '^RAVEN_SELINUX_FIXUP=false' /etc/c4raven-server/setup.conf && return 0
+  case "$(as_root stat -c %C "$dir" 2>/dev/null)" in *:var_log_t:*) return 0 ;; esac
+  for spec in "$dir" "/opt/${dir#/*/}"; do
+    as_root semanage fcontext -a -t var_log_t "$spec(/.*)?" 2>/dev/null && break
+    as_root semanage fcontext -m -t var_log_t "$spec(/.*)?" 2>/dev/null && break
+  done
+  as_root restorecon -R "$dir" 2>/dev/null || true
+  case "$(as_root stat -c %C "$dir" 2>/dev/null)" in
+    *:var_log_t:*) fixed "$dir labelled so that systemd may write the service logs (SELinux)" ;;
+    *) warn "could not label $dir var_log_t; with SELinux enforcing the services may stop with status=209/STDOUT" ;;
+  esac
+}
+
 # fix_log_ownership OWNER DIR [MAIN_LOG] -- systemd (as root) creates a missing
 # StandardOutput=append: file as root; the app's error-log viewer reads them
 # as OWNER. Make sure the directory and raven.log exist owned by OWNER, and
@@ -553,6 +575,7 @@ PY
 fix_log_ownership() {
   local owner=$1 dir=$2 main=${3:-} n
   as_root install -d -o "$owner" -g "$(id -gn "$owner")" "$dir"
+  fix_log_label "$dir"
   if [ -n "$main" ] && ! as_root test -e "$dir/$main"; then
     as_root install -o "$owner" -g "$(id -gn "$owner")" -m 644 /dev/null "$dir/$main"
   fi
