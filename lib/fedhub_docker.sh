@@ -257,22 +257,55 @@ fh_docker_db_dir() {
   FEDHUB_DOCKER_DB_CREDS="$FEDHUB_MONGO44_BASE/credentials"
 }
 
+fh_ctr_is_mongo44() {
+  [ "$(fh_ctr container inspect -f '{{index .Config.Labels "c4raven.mongo"}}' "$1" 2>/dev/null || true)" = 4.4 ]
+}
+
 # fh_docker_db_replace -- an existing database container of the other kind
 # (the release's, on a CPU without AVX; or 4.4, after its folder was moved
 # away) is stopped and renamed, not deleted, so the right one can take its place.
 fh_docker_db_replace() {
-  local have old
+  local have=0
   fh_docker_exists container "$FH_DB_CONTAINER" || return 0
-  have=$(fh_ctr container inspect -f '{{index .Config.Labels "c4raven.mongo"}}' "$FH_DB_CONTAINER" 2>/dev/null || true)
-  if [ "$FH_MONGO44" = 1 ]; then [ "$have" != 4.4 ] || return 0
-  else [ "$have" = 4.4 ] || return 0; fi
-  old="old-$FH_DB_CONTAINER-$(date +%Y%m%d-%H%M%S)"
-  fh_ctr stop "$FH_DB_CONTAINER" >/dev/null 2>&1 || true
-  fh_ctr rename "$FH_DB_CONTAINER" "$old" || die "could not rename the old database container $FH_DB_CONTAINER"
+  fh_ctr_is_mongo44 "$FH_DB_CONTAINER" && have=1
+  [ "$have" != "$FH_MONGO44" ] || return 0
+  fh_ctr_set_aside "$FH_DB_CONTAINER"
+}
+
+# fh_ctr_set_aside CONTAINER -- stop it and keep it under another name.
+fh_ctr_set_aside() {
+  local old
+  old="old-$1-$(date +%Y%m%d-%H%M%S)"
+  fh_ctr stop "$1" >/dev/null 2>&1 || true
+  fh_ctr rename "$1" "$old" || die "could not rename the old database container $1"
   # Out of the hub's network too: there it would still answer to hub-db.
   fh_ctr network disconnect -f "fedhub-$FH_VERSION" "$old" >/dev/null 2>&1 || true
   FH_CHANGED=1
   fixed "stopped the old database container and kept it as $old"
+}
+
+# fh_docker_mongo_version RELEASE -- the MongoDB (6.0) an unpacked release brings.
+fh_docker_mongo_version() {
+  as_root sed -nE 's/^FROM[[:space:]]+(.*\/)?mongo:([0-9]+(\.[0-9]+)?).*/\2/p' "$FEDHUB_DOCKER_BASE/$1/docker/Dockerfile.fedhub-db" 2>/dev/null | head -n 1 || true
+}
+
+# fh_docker_db_version_guard -- a new database container only opens an existing
+# folder with the MongoDB version that made it: the one noted in the folder,
+# else (hubs from before that note) the one of the release that was set up.
+FH_DB_NOTE=.c4raven-mongodb-version
+fh_docker_db_version_guard() {
+  local new old rel
+  [ "$FH_MONGO44" = 1 ] && return 0
+  as_root test -e "$FEDHUB_DOCKER_DB_DIR/WiredTiger" || return 0
+  if fh_docker_exists container "$FH_DB_CONTAINER" && ! fh_ctr_is_mongo44 "$FH_DB_CONTAINER"; then return 0; fi
+  new=$(fh_docker_mongo_version "$FH_VERSION")
+  old=$(as_root cat "$FEDHUB_DOCKER_DB_DIR/$FH_DB_NOTE" 2>/dev/null || true)
+  for rel in $(answers_get RAVEN_FEDHUB_VERSION) $(fh_docker_setup_versions "$FH_VERSION" | tail -n 1); do
+    [ -n "$old" ] && break
+    if [ "$rel" = "$FH_VERSION" ]; then old=$new; else old=$(fh_docker_mongo_version "$rel"); fi
+  done
+  [ -n "$new" ] && [ "$new" = "$old" ] && return 0
+  die "$FEDHUB_DOCKER_DB_DIR already holds a database made by MongoDB ${old:-(version unknown)}, and Federation Hub $FH_VERSION brings MongoDB ${new:-(version unknown)}, so it was not opened. To start with an empty database (it only keeps the last few days of mission updates), move that folder aside and re-run. To keep the release that made it, run $FH_SELF without --artifact. If you know the version is right, write it (for example 6.0) to $FEDHUB_DOCKER_DB_DIR/$FH_DB_NOTE."
 }
 
 # The certificates without the hub running (it may exit straight away when
@@ -341,6 +374,7 @@ fh_docker_containers() {
       --name "$FH_DB_CONTAINER" "${FH_IMG}fedhub-db:$ver" >/dev/null || die "starting $FH_DB_CONTAINER failed (output above)."
     fixed "started $FH_DB_CONTAINER (data in $FEDHUB_DOCKER_DB_DIR)"
   fi
+  [ "$FH_MONGO44" = 1 ] || fh_docker_mongo_version "$ver" | fh_install_file 644 "$FH_ROOT_OWNER" "$FEDHUB_DOCKER_DB_DIR/$FH_DB_NOTE" || true
 
   if fh_docker_exists container "$FH_CONTAINER"; then
     if fh_docker_running "$FH_CONTAINER"; then ok "container $FH_CONTAINER running"
@@ -417,6 +451,7 @@ fh_docker_install() {
   fi
   fh_set_context docker "$ver"
   fh_docker_db_dir
+  fh_docker_db_version_guard
   fh_docker_carry_over
   fh_docker_configs
   fh_docker_containers

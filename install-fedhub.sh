@@ -30,7 +30,7 @@
 #
 # Environment: RAVEN_FEDHUB_ARTIFACT (or RAVEN_FEDHUB_DEB), RAVEN_DOMAIN (host),
 # RAVEN_USER (raven), RAVEN_HOME (/crw/raven, or /opt/raven), RAVEN_DATA_DIR ($RAVEN_HOME/data),
-# RAVEN_VENV, RAVEN_FEDHUB_ENGINE (docker or podman; default: the one that is here),
+# RAVEN_VENV, RAVEN_FEDHUB_ENGINE (docker or podman, for a new hub; an existing one keeps its own),
 # RAVEN_FEDHUB_NEW_DATABASE=1 (the CPU lost AVX: leave the old database, start an empty one). Skip (do nothing, exit 2): RAVEN_FEDHUB_SKIP=1, or
 # RAVEN_FEDHUB_ARTIFACT / RAVEN_FEDHUB_DEB set to an empty value.
 #
@@ -39,7 +39,7 @@
 #
 # Every step checks first and only does what is missing, so after a failure
 # just run it again. Answers are remembered in $RAVEN_HOME/.install-answers
-# (RAVEN_FEDHUB_MODE, _HOST, _VERSION, _DECLINED).
+# (RAVEN_FEDHUB_MODE, _HOST, _VERSION, _ENGINE, _DECLINED).
 set -euo pipefail
 
 # Before anything else (CI runs install.sh with these set). Same precedence as

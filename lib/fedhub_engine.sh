@@ -74,6 +74,8 @@ fh_mongo44_run() {
   local name=$1 net=(); shift
   while [ "$#" -gt 0 ] && [ "$1" != -- ]; do net+=("$1"); shift; done
   shift
+  # Its folder was moved away: it would go on writing to it there.
+  if fh_docker_exists container "$name" && ! as_root test -e "$FEDHUB_MONGO44_BASE/db"; then fh_ctr_set_aside "$name"; fi
   if fh_docker_exists container "$name"; then
     if fh_docker_running "$name"; then ok "container $name running"
     else fh_ctr start "$name" >/dev/null && fixed "started $name"; FH_CHANGED=1; fi
@@ -144,7 +146,7 @@ fh_mongo44_user() {
 # ---- the engine ----------------------------------------------------------------------
 # FH_ENGINE is docker or podman (empty: none chosen yet). Both run as root, so
 # their containers share the host's folders and ports the same way.
-# RAVEN_FEDHUB_ENGINE=docker|podman chooses one.
+# RAVEN_FEDHUB_ENGINE=docker|podman chooses one for a new hub.
 FH_ENGINE=""
 FH_IMG=""    # prefix of locally built images: podman names them localhost/...
 FH_PODMAN_HELPERS="${FH_PODMAN_HELPERS:-/usr/libexec/podman /usr/lib/podman /usr/local/libexec/podman}"
@@ -195,24 +197,55 @@ fh_engine_has_hub() {
   grep -qE "^(fedhub(-db)?-[0-9]|$FEDHUB_MONGO44_UNIT\$)" <<< "$names"
 }
 
-# fh_engine_detect -- the engine to use out of those installed: the one that
-# already has the hub's containers, else a running Docker, else podman, else a
-# stopped Docker. Changes nothing. 1 = none installed.
+# fh_engine_hub_before -- something a container hub leaves behind is on this
+# machine, even if its containers can't be seen (or were removed to upgrade).
+fh_engine_hub_before() {
+  if [ "${MODE:-}" = deb ]; then as_root test -e "$FEDHUB_MONGO44_BASE/db" || as_root test -f "$SYSTEMD_DIR/$FEDHUB_MONGO44_UNIT.service"
+  else [ -n "$(fh_docker_unpacked_version)" ] || as_root test -e "$FEDHUB_DOCKER_DB_DIR"; fi
+}
+
+# fh_engine_detect -- the engine to use out of those installed. An existing hub
+# keeps its engine: a second one would open the same database folder. That is
+# the engine remembered in the answers file, else the one that has the hub's
+# containers, else Docker (all there was before engines were remembered); a
+# stopped Docker can hide a hub, so it is never passed over for podman. A new
+# hub gets RAVEN_FEDHUB_ENGINE, else Docker, else podman.
+# Changes nothing. 1 = none installed, or FH_ENGINE_PROBLEM says what is wrong.
+FH_ENGINE_PROBLEM=""
 fh_engine_detect() {
-  local d=0 p=0
+  local d=0 p=0 up=0 hd=0 hp=0 before=0 owner="" want=${RAVEN_FEDHUB_ENGINE:-}
   [ -n "$FH_ENGINE" ] && return 0
-  case "${RAVEN_FEDHUB_ENGINE:-}" in
-    docker|podman) command -v "$RAVEN_FEDHUB_ENGINE" >/dev/null 2>&1 || return 1
-                   fh_engine_use "$RAVEN_FEDHUB_ENGINE"; return 0 ;;
-  esac
+  FH_ENGINE_PROBLEM=""
   fh_have_docker && d=1
   fh_have_podman && p=1
-  if [ "$d$p" = 11 ]; then
-    if fh_engine_has_hub docker; then p=0
-    elif fh_engine_has_hub podman; then d=0
-    elif as_root docker info >/dev/null 2>&1; then p=0
-    else d=0; fi
+  fh_engine_hub_before && before=1
+  [ "$before" = 0 ] || owner=$(answers_get RAVEN_FEDHUB_ENGINE)
+  if [ -z "$owner" ]; then
+    [ "$d" = 1 ] && as_root docker info >/dev/null 2>&1 && up=1
+    [ "$up" = 1 ] && fh_engine_has_hub docker && hd=1
+    [ "$p" = 1 ] && fh_engine_has_hub podman && hp=1
+    if [ "$hd$hp" = 11 ]; then
+      FH_ENGINE_PROBLEM="both Docker and Podman have Federation Hub containers. Remove the ones you don't use (sudo docker ps -a; sudo podman ps -a) and re-run."
+    elif [ "$hd" = 1 ]; then owner=docker
+    elif [ "$d$up" = 10 ] && { [ "$hp" = 1 ] || { [ "$before" = 0 ] && [ "$want" = podman ] && [ "${MODE:-}" != deb ]; }; }; then
+      FH_ENGINE_PROBLEM="Docker is installed but not running, so it can't be checked for an existing Federation Hub. Start it (sudo systemctl start docker) and re-run."
+    elif [ "$hp" = 1 ]; then owner=podman
+    elif [ "$before" = 1 ]; then owner=docker
+    elif [ -z "$want" ] && [ "$d$up$p" = 101 ] && [ "${MODE:-}" = deb ]; then want=podman   # a new database; Docker can't have one
+    fi
+    [ -z "$FH_ENGINE_PROBLEM" ] || return 1
   fi
+  if [ -n "$owner" ]; then
+    case "$owner$d$p" in
+      docker1?|podman?1) fh_engine_use "$owner"; return 0 ;;
+    esac
+    FH_ENGINE_PROBLEM="this Federation Hub's containers belong to $owner, which is missing here or can't be used (Docker from the snap store, Podman older than 4). Install $owner again and re-run. If that hub is gone for good, set RAVEN_FEDHUB_ENGINE=docker or podman in $ANSWERS_FILE."
+    return 1
+  fi
+  case "$want" in
+    docker|podman) command -v "$want" >/dev/null 2>&1 || return 1
+                   fh_engine_use "$want"; return 0 ;;
+  esac
   if [ "$d" = 1 ]; then fh_engine_use docker
   elif [ "$p" = 1 ]; then fh_engine_use podman
   else return 1; fi
@@ -225,6 +258,7 @@ fh_engine() {
   log "Container engine"
   if fh_engine_detect; then
     ok "$FH_ENGINE present ($("$FH_ENGINE" --version 2>/dev/null | head -n 1))"
+  elif [ -n "$FH_ENGINE_PROBLEM" ]; then die "$FH_ENGINE_PROBLEM No container was changed."
   elif [ "$DISTRO_FAMILY" = rhel ]; then
     pkg_install podman || die "installing podman failed (output above)."
     fh_engine_use podman; fixed "installed podman"
@@ -244,6 +278,7 @@ fh_engine() {
     unit_active docker || { as_root systemctl enable --now docker && fixed "started docker"; } || die "docker would not start: sudo journalctl -u docker -n 50"
   fi
   fh_ctr info >/dev/null 2>&1 || die "$FH_ENGINE is not answering (sudo $FH_ENGINE info)."
+  answers_set RAVEN_FEDHUB_ENGINE "$FH_ENGINE"
 }
 
 # aardvark-dns answers container names on podman networks; a minimal install
@@ -307,7 +342,7 @@ fh_dockerfile_adapt() {
 # fh_ctr_build TAG DOCKERFILE CONTEXT
 fh_ctr_build() {
   local tag=$1 file=$2 dir=$3 ref
-  if [ "$FH_ENGINE" = podman ]; then
+  if [ "$FH_ENGINE" = podman ] || [ -n "${RAVEN_FEDHUB_IMAGES:-}" ]; then
     as_root cat "$file" | fh_dockerfile_adapt "${RAVEN_FEDHUB_IMAGES:+offline}" | fh_install_file 644 "$FH_ROOT_OWNER" "$file.podman" || true
     file="$file.podman"
     if [ -n "${RAVEN_FEDHUB_IMAGES:-}" ]; then
@@ -326,7 +361,7 @@ fh_ctr_build() {
 # Ubuntu 22.04 and Debian 12, have none.) Also written for Docker when another
 # unit waits for this one (the .deb hub's database).
 fh_ctr_boot() {
-  local unit=$1 desc=$2 c start="" stop="" bin dep="network-online.target" req=""; shift 2
+  local unit=$1 desc=$2 c prev="" start="" stop="" bin dep="network-online.target" req=""; shift 2
   [ "$FH_ENGINE" = podman ] && dep="$dep firewalld.service"
   [ "$FH_ENGINE" = docker ] && { dep="$dep docker.service"; req="Requires=docker.service"; }
   if [ "$HAS_SYSTEMD" != 1 ]; then
@@ -335,7 +370,10 @@ fh_ctr_boot() {
   fi
   bin=$(command -v "$FH_ENGINE")
   for c in "$@"; do
+    # The hub connects to its database once, when it starts: wait for the port.
+    [ -z "$start" ] || start="${start}ExecStart=-/bin/bash -c \"for i in {1..60}; do $bin exec $prev bash -c '(exec 3<>/dev/tcp/127.0.0.1/27017)' 2>/dev/null && exit 0; sleep 1; done\""$'\n'
     start="${start}ExecStart=$bin start $c"$'\n'
+    prev=$c
     stop="ExecStop=-$bin stop -t 30 $c"$'\n'"$stop"
   done
   if printf '%s\n' "[Unit]" "Description=$desc" "Wants=network-online.target" "After=$dep" ${req:+"$req"} "" \

@@ -140,12 +140,12 @@ make_deb() {  # make_deb DIR VERSION -> path
   printf 'fake deb\n' > "$1/takserver-fed-hub_${2}_all.deb"
   printf '%s' "$1/takserver-fed-hub_${2}_all.deb"
 }
-make_zip() {  # make_zip PATH VERSION
+make_zip() {  # make_zip PATH VERSION  (FH_TEST_MONGO: the MongoDB it brings)
   local src=$T/zipsrc/fedhub-docker-$2
   rm -rf "$T/zipsrc"; mkdir -p "$src/docker" "$src/tak"
   echo "$2" > "$src/tak/version.txt"
   printf 'FROM eclipse-temurin:17-jammy\nRUN apt update && \\\n\tapt-get install -y vim\nENTRYPOINT ["x"]\n' > "$src/docker/Dockerfile.fedhub"
-  printf 'FROM mongo:6.0\nRUN mkdir -p /var/lib/mongodb\n' > "$src/docker/Dockerfile.fedhub-db"
+  printf 'FROM mongo:%s\nRUN mkdir -p /var/lib/mongodb\n' "${FH_TEST_MONGO:-6.0}" > "$src/docker/Dockerfile.fedhub-db"
   make_fh_tree "$src/tak/federation-hub" 1
   mkdir -p "$(dirname "$1")"
   (cd "$T/zipsrc" && python3 -I -c 'import shutil, sys; shutil.make_archive(sys.argv[1][:-4], "zip", ".", sys.argv[2])' "$1" "fedhub-docker-$2")
@@ -190,11 +190,12 @@ for u in "$@"; do
     is-active)  [ -e "$ST/active/$u" ] || exit 3 ;;
     is-enabled) [ -e "$ST/enabled/$u" ] || exit 1 ;;
     start|restart)
-      [ -e "$ST/fail-$u" ] && exit 1; touch "$ST/active/$u"
+      [ -e "$ST/fail-$u" ] && exit 1; touch "$ST/active/$u"; rm -f "$ST/$u-down"
       [ "$act" = restart ] && echo "$u" >> "$L/restarts"
       [ "$u" = federation-hub ] && { rm -f "$ST/substate-exited"; [ -e "$ST/heal-on-restart" ] && rm -f "$ST/ports-down"; } ;;
     stop) rm -f "$ST/active/$u" ;;
-    enable) touch "$ST/enabled/$u"; [ "$now" = 1 ] && touch "$ST/active/$u" ;;
+    enable) [ "$now" = 1 ] && [ -e "$ST/fail-$u" ] && exit 1
+            touch "$ST/enabled/$u"; [ "$now" = 1 ] && { touch "$ST/active/$u"; rm -f "$ST/$u-down"; } ;;
     cat) [ -e "$SYSTEMD_DIR/$u.service" ] || [ -e "$ST/fragment" ] || exit 1 ;;
   esac
 done
@@ -281,6 +282,8 @@ EOF
 #!/bin/bash
 E=${0##*/}; D=$ST/$E
 echo "$E $*" >> "$L/$E"
+# A stopped daemon answers nothing but --version, and lists no containers.
+[ "$1" != --version ] && [ -e "$ST/$E-down" ] && { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
 ver() { local n=${1#c4raven-}; n=${n#fedhub-certs-}; n=${n#fedhub-db-}; printf '%s' "${n#fedhub-}"; }
 map() { printf '%s' "$FEDHUB_DOCKER_BASE/$(ver "$1")/tak"; }
 state() {  # state NAME -> true|false
@@ -483,6 +486,7 @@ test_podman_e2e() {
   check "database by name on the hub's network" grep -q -- "--network fedhub-$V2 --network-alias hub-db --name fedhub-db-$V2" "$L/podman"
   check "boot unit: database first, then the hub" test "$(grep -oE 'start fedhub.*' "$u" | tr '\n' ' ')" = "start fedhub-db-$V2 start fedhub-$V2 "
   check "  ... enabled" test -e "$ST/enabled/fedhub-containers"
+  check "  ... waits for the database in between" bash -c 'grep -A1 "start fedhub-db-" "$1" | grep -q "exec fedhub-db-.*/dev/tcp/127.0.0.1/27017"' _ "$u"
   run_fh --check; expect_rc 0 "--check"
   run_fh; expect_rc 0 "re-run"; check "re-run: nothing fixed" lacks "fixed:"
   docker_install "$V1"; expect_rc 1 "another release is refused"
@@ -499,18 +503,65 @@ test_podman_docker_emulation() {
 test_engine_choice() {
   local e
   e() { (load_libs; MODE=${1:-docker}; fh_engine_detect; echo "$FH_ENGINE"); }
+  mkdir -p "$FEDHUB_DOCKER_BASE"
   check "only docker" test "$(e)" = docker
   add_podman
   check "both, docker running: docker" test "$(e)" = docker
-  touch "$ST/docker-down"; check "both, docker stopped: podman" test "$(e)" = podman
+  touch "$ST/docker-down"; check "both, docker stopped: docker (it may hold a hub)" test "$(e)" = docker
+  check "  ... asked for podman: can't tell, so neither" test -z "$(RAVEN_FEDHUB_ENGINE=podman e)"
+  rm "$ST/docker-down"; check "asked for podman, no hub in docker: podman" test "$(RAVEN_FEDHUB_ENGINE=podman e)" = podman
   echo true > "$ST/docker/containers/fedhub-$V2"
   check "both, the hub's containers in docker: docker" test "$(e)" = docker
-  rm "$ST/docker/containers/"* "$ST/docker-down"; echo true > "$ST/podman/containers/fedhub-$V2"
+  check "  ... even when asked for podman" test "$(RAVEN_FEDHUB_ENGINE=podman e)" = docker
+  echo true > "$ST/podman/containers/fedhub-$V2"; check "hub containers in both: neither" test -z "$(e)"
+  rm "$ST/docker/containers/"*; echo true > "$ST/podman/containers/fedhub-$V2"
   check "both, the hub's containers in podman: podman" test "$(e)" = podman
-  check "RAVEN_FEDHUB_ENGINE wins" test "$(RAVEN_FEDHUB_ENGINE=docker e)" = docker
+  check "  ... even when asked for docker" test "$(RAVEN_FEDHUB_ENGINE=docker e)" = podman
+  touch "$ST/docker-down"; check "  ... docker stopped, nothing remembered: can't tell" test -z "$(e)"
+  rm "$ST/podman/containers/"*
   rm "$S/docker"; echo 3.4.4 > "$ST/podman-version"
   check "podman 3 can't run the Docker release" test -z "$(e)"
   check "  ... but can run the .deb hub's database" test "$(e deb)" = podman
+}
+
+# A hub from an updater that remembered no engine: those only knew Docker.
+old_docker_hub() {
+  docker_install "$1"; expect_rc 0 "a hub in Docker"
+  sed -i '/^RAVEN_FEDHUB_ENGINE=/d' "$RAVEN_HOME/.install-answers"
+  rm -f "$FEDHUB_DOCKER_DB_DIR/.c4raven-mongodb-version"
+  touch "$FEDHUB_DOCKER_DB_DIR/WiredTiger"
+  add_podman; : > "$L/podman"
+}
+no_podman_hub() { check "  ... no hub in podman" bash -c '! grep -qE "^podman (run|build)" "$1"' _ "$L/podman"; }
+
+test_docker_stopped_keeps_engine() {
+  old_docker_hub "$V2"
+  rm -f "$ST/active/docker"; touch "$ST/docker-down" "$ST/fail-docker"
+  run_fh --check; expect_rc 3 "Docker stopped, podman here: --check"
+  run_fh; expect_rc 1 "Docker won't start: stops"
+  check "  ... says so" has "docker would not start"; no_podman_hub
+  rm "$ST/fail-docker"
+  run_fh; expect_rc 0 "Docker starts: re-run"
+  check "  ... same hub" bash -c '[ "$(grep -c "^docker run .*--name fedhub-db" "$1")" = 1 ]' _ "$L/docker"; no_podman_hub
+  check "  ... remembered" grep -qx RAVEN_FEDHUB_ENGINE=docker "$RAVEN_HOME/.install-answers"
+  rm "$S/docker"
+  run_fh; expect_rc 1 "Docker removed: stops"
+  check "  ... names it" has "belong to docker"; no_podman_hub
+}
+
+test_docker_hub_asked_for_podman() {
+  old_docker_hub "$V1"
+  export RAVEN_FEDHUB_ENGINE=podman
+  docker_install "$V2"; expect_rc 1 "newer release, podman asked for: refused as another release"
+  check "  ... with Docker's command" has "sudo docker rm -f"; no_podman_hub
+  touch "$ST/docker-down"; rm -f "$ST/active/docker"
+  docker_install "$V2"; expect_rc 1 "  ... the same with Docker stopped"; no_podman_hub
+  rm "$ST/docker/containers/"*; : > "$L/docker"
+  FH_TEST_MONGO=8.0 docker_install "$V2"; expect_rc 1 "old containers removed, another MongoDB version: stops"
+  check "  ... names both versions" bash -c 'grep -q "MongoDB 6.0.*MongoDB 8.0" <<< "$1"' _ "$OUT"
+  check "  ... nothing started" bash -c '! grep -q "^docker run" "$1"' _ "$L/docker"
+  rm -rf "${FEDHUB_DOCKER_BASE:?}/$V2"
+  docker_install "$V2"; expect_rc 0 "the same MongoDB version: upgrades, in Docker"; no_podman_hub
 }
 
 test_podman_offline_images() {
@@ -523,6 +574,13 @@ test_podman_offline_images() {
   docker_install "$V2"; expect_rc 0 "all base images in the bundle: installs"
   check "  ... no package steps" bash -c '! grep -q apt "$1"' _ "$FEDHUB_DOCKER_BASE/$V2/docker/Dockerfile.fedhub.podman"
   check "  ... nothing pulled" bash -c '! grep -q "^podman pull" "$1"' _ "$L/podman"
+}
+
+test_docker_offline_images() {
+  export RAVEN_OFFLINE_INSTALL=1 RAVEN_FEDHUB_IMAGES=$T/images; mkdir -p "$T/images"
+  touch "$T/images/docker.io_library_mongo_6.0.tar" "$T/images/docker.io_library_eclipse-temurin_17-jammy.tar"
+  docker_install "$V2"; expect_rc 0 "offline bundle with Docker: installs from its images"
+  check "  ... nothing pulled, no package steps" bash -c '! grep -q "^docker pull" "$1" && ! grep -q apt "$2"' _ "$L/docker" "$FEDHUB_DOCKER_BASE/$V2/docker/Dockerfile.fedhub.podman"
 }
 
 # ---- no AVX: MongoDB 4.4 -------------------------------------------------------------------
@@ -741,6 +799,9 @@ test_deb_no_avx() {
   check "  ... starts at boot" bash -c 'grep -q "ExecStart=.*podman start fedhub-mongodb" "$1/fedhub-mongodb.service" && [ -e "$2/enabled/fedhub-mongodb" ]' _ "$SYSTEMD_DIR" "$ST"
   check "  ... before the hub, which does not need mongod" bash -c 'grep -q "^Wants=fedhub-mongodb.service" "$1" && grep -q "^After=.* fedhub-mongodb.service" "$1" && grep -q "^ExecStartPre=.*/dev/tcp/127.0.0.1/27117" "$1" && ! grep -q "[^-]mongod.service" "$1"' _ "$u"
   run_fh; expect_rc 0 "re-run"; check "re-run: nothing fixed" lacks "fixed:"
+  mv "$FEDHUB_MONGO44_BASE" "$T/moved44"
+  run_fh; expect_rc 0 "the 4.4 folder moved away, still no AVX: re-run"
+  check "  ... a new container on a new folder, the old one kept" bash -c '[ -e "$1/db/WiredTiger" ] && ls "$2"/old-fedhub-mongodb-* >/dev/null' _ "$FEDHUB_MONGO44_BASE" "$ST/podman/containers"
   set_cpu avx; run_fh; expect_rc 0 "AVX now: re-run"
   check "  ... keeps its database" bash -c '! grep -q mongodb-org "$1"' _ "$L/apt"
   check "  ... nothing changed" lacks "fixed:"
@@ -797,8 +858,11 @@ t docker_lost_avx        test_docker_lost_avx
 t podman_e2e             test_podman_e2e
 t podman_emulation       test_podman_docker_emulation
 t podman_offline         test_podman_offline_images
+t docker_offline         test_docker_offline_images
 t podman_no_avx          test_podman_no_avx
 t engine_choice          test_engine_choice
+t engine_docker_stopped  test_docker_stopped_keeps_engine
+t engine_asked_podman    test_docker_hub_asked_for_podman
 t deb_no_avx             test_deb_no_avx
 t deb_lost_avx           test_deb_lost_avx
 t deb_no_avx_mongod      test_deb_no_avx_running_mongod
