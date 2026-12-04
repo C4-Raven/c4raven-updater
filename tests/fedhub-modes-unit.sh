@@ -41,7 +41,7 @@ new_env() {
   export APT_SOURCES_DIR=$T/etc/apt KEYRING_DIR=$T/keyrings YUM_REPOS_DIR=$T/etc/yum.repos.d
   export FEDHUB_MONGOD_BIN=fake-mongod FEDHUB_MONGOSH_BIN=fake-mongosh FEDHUB_WAIT_SECS=4 FEDHUB_MONGO_WAIT_SECS=2
   export FEDHUB_TTY=$T/no-tty FEDHUB_ARCH=amd64
-  unset RAVEN_FEDHUB_ENGINE RAVEN_FEDHUB_IMAGES RAVEN_OFFLINE_INSTALL
+  unset RAVEN_FEDHUB_NEW_DATABASE RAVEN_FEDHUB_ENGINE RAVEN_FEDHUB_IMAGES RAVEN_OFFLINE_INSTALL
   export FEDHUB_MONGO44_BASE=$T/var/lib/fedhub-mongodb44 FEDHUB_MONGO_DATA=$T/var/lib/mongodb
   mkdir -p "$ST/podman/images" "$ST/podman/networks" "$ST/podman/containers" "$T/podman-helpers"
   touch "$T/podman-helpers/aardvark-dns"; chmod +x "$T/podman-helpers/aardvark-dns"
@@ -549,7 +549,17 @@ test_podman_no_avx() { set_os rocky 9 "rhel centos fedora"; use_podman; no_avx_r
 test_docker_lost_avx() {
   docker_install "$V2"; expect_rc 0 "install with AVX"
   touch "$FEDHUB_DOCKER_DB_DIR/WiredTiger"; set_cpu no-avx
-  run_fh; expect_rc 0 "moved to a CPU without AVX: re-run"
+  cp -r "$RAVEN_HOME" "$T/before"; : > "$L/docker"
+  run_fh; expect_rc 1 "moved to a CPU without AVX: stops"
+  check "  ... says where the data is and what it needs" bash -c 'grep -qF "$FEDHUB_DOCKER_DB_DIR" <<< "$1" && grep -q "needs a CPU with AVX" <<< "$1" && grep -q "\"host\"" <<< "$1"' _ "$OUT"
+  check "  ... nothing changed" bash -c 'diff -r "$1" "$2" && ! grep -qE "docker (run|stop|rename|pull|build)" "$3" && [ ! -e "$FEDHUB_MONGO44_BASE" ]' _ "$RAVEN_HOME" "$T/before" "$L/docker"
+  docker_install "$V2"; expect_rc 1 "  ... the same with the release file given"
+  run_fh --check; expect_rc 0 "--check still works"
+  check "  ... and says so" has "needs a CPU with AVX"
+  OUT=$(FEDHUB_SCRIPT=$REPO/install-fedhub.sh bash -c 'set -e; . "$1/lib/common.sh"; fedhub_section raven; print_summary; echo went on' _ "$REPO" 2>&1)
+  check "update.sh's Federation Hub step reports it" has "can't run on this CPU"
+  check "  ... and carries on" has "went on"
+  RAVEN_FEDHUB_NEW_DATABASE=1 run_fh; expect_rc 0 "RAVEN_FEDHUB_NEW_DATABASE=1: installs"
   check "  ... says the old database stays as it is" has "holds a database from a newer MongoDB"
   check "  ... old container kept under another name" bash -c 'ls "$1"/old-fedhub-db-* >/dev/null' _ "$ST/docker/containers"
   check "  ... 4.4 never gets the old folder" bash -c '! grep "mongo:4.4" "$1" | grep -q "$FEDHUB_DOCKER_DB_DIR"' _ "$L/docker"
@@ -741,6 +751,20 @@ test_deb_no_avx() {
   check "  ... the unit too" bash -c 'grep -qx "Requires=mongod.service" "$1" && ! grep -q "fedhub-mongodb\|ExecStartPre" "$1"' _ "$u"
 }
 
+test_deb_lost_avx() {
+  deb_install; expect_rc 0 "install with AVX"
+  mkdir -p "$FEDHUB_MONGO_DATA"; touch "$FEDHUB_MONGO_DATA/WiredTiger"
+  set_cpu no-avx; rm -f "$ST/active/mongod"; add_podman; touch "$ST/docker-down"
+  cp "$SYSTEMD_DIR/federation-hub.service" "$T/unit"; : > "$L/apt"
+  run_fh; expect_rc 1 "the .deb hub's machine lost AVX: stops"
+  check "  ... names the data folder" has "$FEDHUB_MONGO_DATA"
+  check "  ... nothing installed" test ! -s "$L/apt"
+  run_fh --repair-unit; check "--repair-unit doesn't switch databases" cmp -s "$T/unit" "$SYSTEMD_DIR/federation-hub.service"
+  RAVEN_FEDHUB_NEW_DATABASE=1 run_fh; expect_rc 0 "RAVEN_FEDHUB_NEW_DATABASE=1: installs with MongoDB 4.4"
+  check "  ... the old folder untouched" test "$(ls "$FEDHUB_MONGO_DATA")" = WiredTiger
+  run_fh; expect_rc 0 "later runs don't need the setting"
+}
+
 test_deb_no_avx_running_mongod() {
   set_cpu no-avx; printf '#!/bin/sh\nexit 0\n' > "$S/fake-mongod"; chmod +x "$S/fake-mongod"
   touch "$ST/active/mongod"
@@ -776,6 +800,7 @@ t podman_offline         test_podman_offline_images
 t podman_no_avx          test_podman_no_avx
 t engine_choice          test_engine_choice
 t deb_no_avx             test_deb_no_avx
+t deb_lost_avx           test_deb_lost_avx
 t deb_no_avx_mongod      test_deb_no_avx_running_mongod
 t deb_no_avx_password    test_deb_no_avx_wrong_password
 t deb_trixie_java        test_deb_trixie_no_java17

@@ -834,6 +834,7 @@ fedhub_section() {
   if [ ! -f "$script" ]; then warn "$script is missing; Federation Hub not checked"; return 0; fi
   out=$(bash "$script" --check 2>&1) || rc=$?
   [ -n "$out" ] && printf '    %s\n' "$out"
+  case "$out" in *"needs a CPU with AVX"*) warn "Federation Hub's database can't run on this CPU (details above); Raven itself is fine" ;; esac
   case "$rc" in
     0) ok "Federation Hub installed and Raven connected to it" ;;
     2) ;;

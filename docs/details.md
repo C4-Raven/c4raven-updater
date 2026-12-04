@@ -219,10 +219,13 @@ installer then runs **MongoDB 4.4** in a container instead, and says so.
 
 - MongoDB 4.4 works with Federation Hub but no longer gets security fixes. It
   only accepts connections from this machine, with a password.
-- Its data is in `/var/lib/fedhub-mongodb44`. A database folder from a newer
-  MongoDB is never opened with 4.4: it is left as it is, and the hub starts
-  with an empty database. Only the last few days of mission updates are kept
-  there; certificates, partners and policies are elsewhere.
+- Its data is in `/var/lib/fedhub-mongodb44`.
+- If the hub already has a database from MongoDB 5 or newer (the VM used to have
+  AVX), the installer stops, changes nothing and says where that database is.
+  Give the VM a CPU type with AVX again. Or leave the old database where it is
+  and start with an empty one: `RAVEN_FEDHUB_NEW_DATABASE=1 ./install-fedhub.sh`.
+  Only the last few days of mission updates are kept in it; certificates,
+  partners and policies are elsewhere. `update.sh` reports this and carries on.
 - If the machine gets a CPU with AVX later, the hub keeps using MongoDB 4.4
   and its data. To change to a current MongoDB (with an empty database), move
   the folder away and run the installer again:

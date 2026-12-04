@@ -30,6 +30,31 @@ fh_mongo44_wanted() {
   return 0
 }
 
+# fh_old_db_dir -- the folder of the hub's normal database: the release's
+# container's, or the packaged mongod's.
+fh_old_db_dir() {
+  local d=""
+  if [ "${MODE:-}" = docker ]; then printf '%s' "$FEDHUB_DOCKER_DB_DIR"; return 0; fi
+  d=$(as_root sed -nE 's/^[[:space:]]+dbPath:[[:space:]]*["'\'']?([^"'\''[:space:]]+).*/\1/p' "$MONGOD_CONF" 2>/dev/null | head -n 1 || true)
+  printf '%s' "${d:-$FEDHUB_MONGO_DATA}"
+}
+
+# fh_mongo44_blocked -- 0 if the hub would need MongoDB 4.4 here but already
+# has a database from a newer MongoDB: the machine lost AVX, and only the admin
+# can say whether to give it back or to start again with an empty database
+# (RAVEN_FEDHUB_NEW_DATABASE=1).
+fh_mongo44_blocked() {
+  [ "${RAVEN_FEDHUB_NEW_DATABASE:-0}" = 1 ] && return 1
+  as_root test -e "$FEDHUB_MONGO44_BASE/db/WiredTiger" && return 1
+  fh_mongo44_wanted && as_root test -e "$(fh_old_db_dir)/WiredTiger"
+}
+
+# fh_mongo44_guard -- stop before anything is changed.
+fh_mongo44_guard() {
+  fh_mongo44_blocked || return 0
+  die "Federation Hub's database in $(fh_old_db_dir) was made by MongoDB 5 or newer, which needs a CPU with AVX, and this CPU has none (as the operating system sees it). Nothing was changed. Set the VM's CPU type to \"host\" (or any type that passes AVX through), start the VM again, and re-run. Or, to leave that database where it is and start with a new, empty one (MongoDB 4.4), run: RAVEN_FEDHUB_NEW_DATABASE=1 $FH_SELF"
+}
+
 # fh_mongo44_notice OLD_DATA_DIR -- say plainly what is being used and why.
 fh_mongo44_notice() {
   if as_root test -e "$FEDHUB_MONGO44_BASE/db/WiredTiger"; then

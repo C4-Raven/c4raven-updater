@@ -208,7 +208,7 @@ fh_deb_preflight() {
 fh_deb_prereqs() {
   log "MongoDB and Java"
   if [ "$FH_MONGO44" = 1 ]; then
-    fh_mongo44_notice "$FEDHUB_MONGO_DATA"
+    fh_mongo44_notice "$(fh_old_db_dir)"
     fh_engine
   else
     fh_deb_mongod
@@ -465,7 +465,7 @@ fh_deb_unit_db() {
   local u="$SYSTEMD_DIR/federation-hub.service" m=$FEDHUB_MONGO44_UNIT tmp
   as_root grep -q 'federation-hub-broker\.sh' "$u" 2>/dev/null || return 0
   tmp=$(mktemp)
-  if fh_mongo44_wanted; then
+  if fh_mongo44_wanted && ! fh_mongo44_blocked; then
     as_root sed -E "/^After=/s/\bmongod\.service/$m.service/; s/^Requires=mongod\.service\$/Wants=$m.service/" "$u" > "$tmp"
     grep -q '^ExecStartPre=.*/dev/tcp/' "$tmp" || sed -i "/^\[Service\]/a ExecStartPre=/bin/bash -c \"for i in {1..60}; do (exec 3<>/dev/tcp/127.0.0.1/$FEDHUB_MONGO44_PORT) 2>/dev/null \&\& exit 0; sleep 1; done; exit 0\"" "$tmp"
   else
