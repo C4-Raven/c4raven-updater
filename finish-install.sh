@@ -634,26 +634,37 @@ if [[ "$HAS_SYSTEMD" == 1 ]] || curl -s -o /dev/null --max-time 3 http://127.0.0
 fi
 
 # ---- 11. first administrator -------------------------------------------------------------------------
+FIRST_LOGIN=""
 if [[ "$BACKEND_UP" == 1 ]]; then
   log "First administrator account"
   seed="$(mktemp)"
   if retry curl -fsSL "$SETUP_REPO_RAW/seed_admin.py" -o "$seed"; then
     as_root install -o "$APP_USER" -g "$APP_USER" -m 644 "$seed" "$APP_HOME/seed_admin.py"
     rc=0
-    as_app_sh "cd $(q "$WORKDIR") && RAVEN_DATA_FOLDER=$(q "$DATA_DIR") $(q "$PY") $(q "$APP_HOME/seed_admin.py")" || rc=$?
+    as_app_sh "cd $(q "$WORKDIR") && RAVEN_DATA_FOLDER=$(q "$DATA_DIR") $(q "$PY") $(q "$APP_HOME/seed_admin.py")" > "$seed.out" || rc=$?
+    cat "$seed.out"
+    # seed_admin.py names the account the default password still works for:
+    # "Admin", or "administrator" on a server installed before v2.5.24.
+    FIRST_LOGIN=$(sed -n "s/^First login: username '\([^']*\)'.*/\1/p" "$seed.out" | tail -n 1)
     case "$rc" in
-      0) fixed "administrator account ready (must set a new password at first login)" ;;
+      0) if grep -q '^Created admin account' "$seed.out"; then
+           fixed "administrator account created"
+         else
+           ok "the administrator account must set a new password at first login"
+         fi ;;
       3) ok "accounts already exist; left untouched" ;;
       *) warn "seed_admin.py exited $rc" ;;
     esac
   else
     warn "could not fetch seed_admin.py from $SETUP_REPO_RAW"
   fi
-  rm -f "$seed"
+  rm -f "$seed" "$seed.out"
+fi
 
-  log "Testing a login as administrator"
-  RESULT=$(python3 - <<'EOF'
-import http.cookiejar, json, urllib.request, urllib.error
+if [[ -n "$FIRST_LOGIN" ]]; then
+  log "Testing a login as $FIRST_LOGIN"
+  RESULT=$(python3 - "$FIRST_LOGIN" <<'EOF'
+import http.cookiejar, json, sys, urllib.request, urllib.error
 jar = http.cookiejar.CookieJar()
 op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
 H = {"Accept": "application/json", "Content-Type": "application/json"}
@@ -667,7 +678,7 @@ def call(m, p, b=None):
         except Exception: return e.code, {}
 s, d = call("GET", "/api/login")
 tok = d.get("response", {}).get("csrf_token", "")
-s, d = call("POST", "/api/login", json.dumps({"username": "administrator", "password": "password", "csrf_token": tok}).encode())
+s, d = call("POST", "/api/login", json.dumps({"username": sys.argv[1], "password": "password", "csrf_token": tok}).encode())
 r = d.get("response", {})
 if s == 200:
     print("ok" + (" (must set a new password first)" if r.get("force_password_change") else ""))
@@ -676,9 +687,8 @@ else:
 EOF
 ) || RESULT="could not run the login test"
   case "$RESULT" in
-    ok*) ok "administrator / password logs in $RESULT" ;;
-    *)   echo "    administrator / password: $RESULT"
-         echo "    (expected if the password was already changed; log in with the new one)" ;;
+    ok*) ok "$FIRST_LOGIN / password logs in $RESULT" ;;
+    *)   echo "    $FIRST_LOGIN / password: $RESULT" ;;
   esac
 fi
 
@@ -690,9 +700,11 @@ fedhub_section raven
 echo
 echo "finish-install.sh done."
 print_summary
-cat <<EOF
-
-Open https://<your domain or this server's IP> and log in as 'administrator'
-(password 'password' unless it has been changed), then set a real password.
-EOF
+echo
+if [[ -n "$FIRST_LOGIN" ]]; then
+  echo "Open https://<your domain or this server's IP> and log in as '$FIRST_LOGIN'"
+  echo "(password 'password'), then set a real password."
+else
+  echo "Open https://<your domain or this server's IP> and log in with your administrator account."
+fi
 [[ "$BACKEND_UP" == 1 || "$HAS_SYSTEMD" == 0 ]]

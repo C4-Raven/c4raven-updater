@@ -184,7 +184,7 @@ rc=$?
 tail -20 "$OUT/C-finish.log"
 expect "C: finish-install.sh exits 0" [ "$rc" = 0 ]
 expect "C: database recreated and at head" db_at_head
-expect "C: administrator can log in" grep -q "administrator / password logs in" "$OUT/C-finish.log"
+expect "C: Admin can log in" grep -q "Admin / password logs in" "$OUT/C-finish.log"
 verify C
 
 # ---- D: no systemd ------------------------------------------------------------------
