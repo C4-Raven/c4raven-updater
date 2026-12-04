@@ -352,7 +352,7 @@ missing or broken:
 | RabbitMQ | plugins enabled first, then `rabbitmq.conf`; restarted only if that changed or it's down |
 | secrets file | `$RAVEN_HOME/.raven-secrets.env`, kept in step with `config.yml`'s database URI |
 | services | writes `raven` / `eud_handler` / `eud_handler_ssl` / `cot_parser` units that don't exist anywhere (packaged units are left alone), enables them and starts whatever isn't running |
-| admin | runs `seed_admin.py` (it only touches a brand-new database) and tests an `administrator` login |
+| admin | runs `seed_admin.py` (it only touches an account still on the default password) and tests that account's login |
 
 It never drops the database, never regenerates an existing CA or
 `config.yml`, and never replaces an existing nginx site. Templates come
@@ -371,9 +371,10 @@ the database schema is at head, the login-related settings (no secrets),
 every account's active / site-access / forced-password-change / two-factor
 flags, a scripted browser-style login both straight to the backend and
 through nginx, the nginx sites (including whether they clear `X-Ssl-Cert`)
-and certificates, and recent errors. It tests `administrator` / `password`
-by default; use `LOGIN_USER=... LOGIN_PASS=... ./diagnose-login.sh` for
-another account.
+and certificates, and recent errors. It tests the first administrator
+(`Admin`, or `administrator` on a server installed before v2.5.24) with the
+default password; use `LOGIN_USER=... LOGIN_PASS=... ./diagnose-login.sh`
+for another account.
 
 ## Rolling back
 

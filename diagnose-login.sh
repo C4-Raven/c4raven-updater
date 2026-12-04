@@ -3,7 +3,7 @@
 # c4raven-server-setup (the `raven` layout under /crw/raven, or /opt/raven
 # for older installs and the packages).
 #
-#   ./diagnose-login.sh                      # tests administrator / password
+#   ./diagnose-login.sh                      # tests the first administrator / password
 #   LOGIN_USER=bob LOGIN_PASS='...' ./diagnose-login.sh
 #
 # Changes nothing. Prints no passwords, keys or tokens from the config; the
@@ -19,7 +19,7 @@ if [ -z "${RAVEN_HOME:-}" ]; then
   fi
 fi
 DATA="$RAVEN_HOME/data"
-LOGIN_USER="${LOGIN_USER:-administrator}"
+LOGIN_USER="${LOGIN_USER:-}"   # empty: the first administrator, looked up below
 LOGIN_PASS="${LOGIN_PASS:-password}"
 
 h() { printf '\n===== %s\n' "$1"; }
@@ -129,6 +129,18 @@ sudo -u postgres psql -d "${DBNAME:-raven}" -XAt -F ' | ' -c "
   left join roles_users ru on ru.user_id = u.id
   left join role r on r.id = ru.role_id
   group by u.id order by u.id;" 2>&1
+
+# The first administrator is "Admin", or "administrator" on a server
+# installed before v2.5.24 (which keeps that name).
+if [ -z "$LOGIN_USER" ]; then
+  LOGIN_USER=$(sudo -u postgres psql -d "${DBNAME:-raven}" -XAt -c "
+    select u.username from \"user\" u
+    join roles_users ru on ru.user_id = u.id join role r on r.id = ru.role_id
+    where r.name = 'administrator' and u.username in ('Admin', 'administrator')
+    order by u.id limit 1;" 2>/dev/null)
+  LOGIN_USER="${LOGIN_USER:-Admin}"
+fi
+echo "The login tests below use: $LOGIN_USER"
 
 # Browser-like login: GET /api/login for the CSRF token, POST the
 # credentials as JSON, then GET /api/me with the session cookie.
