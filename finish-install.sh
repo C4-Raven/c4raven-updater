@@ -69,6 +69,34 @@ fetch() {  # fetch RELPATH DEST  (from the setup repo, with retries)
   return "$rc"
 }
 
+# install_poetry PYTHON -- Poetry for the app user, the way the installers'
+# ih_poetry_install does it: a venv in ~/.local/share/pypoetry/venv (where
+# install.python-poetry.org put it), ~/.local/bin/poetry linked to it, filled
+# from the setup repo's lib/poetry-requirements.txt with pip --require-hashes,
+# so every wheel is the one pinned there by sha256 and nothing is piped into a
+# shell. The packaged copy of that file is used when there is one.
+install_poetry() {
+  local py=$1 reqs rc=0
+  reqs="$(mktemp)"
+  if ! cat /usr/share/c4raven-server/lib/poetry-requirements.txt > "$reqs" 2>/dev/null \
+     && ! retry curl -fsSL "$SETUP_REPO_RAW/lib/poetry-requirements.txt" -o "$reqs"; then
+    rm -f "$reqs"; warn "could not fetch lib/poetry-requirements.txt from $SETUP_REPO_RAW"; return 1
+  fi
+  if ! grep -q -- '--hash=sha256:' "$reqs"; then
+    rm -f "$reqs"; warn "lib/poetry-requirements.txt from $SETUP_REPO_RAW has no hashes; not using it"; return 1
+  fi
+  as_app_sh "mkdir -p ~/.local/share/pypoetry ~/.local/bin && cat > ~/.local/share/pypoetry/requirements.txt" < "$reqs" || rc=$?
+  rm -f "$reqs"
+  [[ "$rc" == 0 ]] || return "$rc"
+  # shellcheck disable=SC2016  # expanded by the app user's shell
+  retry as_app_sh 'set -e; d=$HOME/.local/share/pypoetry; rm -rf "$d/venv"
+    '"$(q "$py")"' -m venv "$d/venv"
+    "$d/venv/bin/python" -m pip install --quiet --disable-pip-version-check --no-cache-dir \
+      --require-hashes --only-binary=:all: --no-deps -r "$d/requirements.txt"
+    "$d/venv/bin/poetry" --version >/dev/null
+    ln -sfn "$d/venv/bin/poetry" "$HOME/.local/bin/poetry"' </dev/null
+}
+
 # el_setup 'SHELL CODE' -- Rocky/RHEL only: run CODE as root with the installer's
 # own lib/distro.sh loaded (PostgreSQL's first start, SELinux labels, firewalld,
 # nginx's stock site), so that a repair and an install do the same thing.
@@ -150,7 +178,7 @@ if [[ "$BACKEND" == source ]]; then
   if ! as_app test -x "$APP_HOME/.local/bin/poetry"; then
     PYBIN=python3
     [[ "$DISTRO_FAMILY" == rhel ]] && PYBIN=python3.12
-    retry as_app_sh "curl -sSL https://install.python-poetry.org | $PYBIN -" || die "Could not install Poetry (network?)."
+    install_poetry "$PYBIN" || die "Could not install Poetry (network?)."
     fixed "installed Poetry for $APP_USER"
   fi
   if ! as_app test -x "$VENV/bin/raven" || ! as_app "$PY" -c 'import raven.app' >/dev/null 2>&1; then
