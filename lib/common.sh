@@ -653,6 +653,7 @@ SETUP_REPO_RAW="${SETUP_REPO_RAW:-$SETUP_REPO_RAW_BASE/master}"
 # c4raven-server's range (python = ">=3.11.5, <3.15"); 1 if it is outside it,
 # 2 if it is not there. PY_FLOOR_VERSION: the version it reported.
 PY_FLOOR_VERSION=""
+# shellcheck disable=SC2034  # PY_FLOOR_VERSION is read by update.sh
 python_floor_ok() {
   PY_FLOOR_VERSION=""
   as_user "$1" test -x "$2" 2>/dev/null || as_user "$1" bash -c 'command -v "$1"' _ "$2" >/dev/null 2>&1 || return 2
