@@ -198,11 +198,84 @@ fh_deb_preflight() {
   local deb=${1:-} abs
   FH_MONGO44=0
   if fh_mongo44_wanted; then FH_MONGO44=1
-  else command -v "$FEDHUB_MONGOD_BIN" >/dev/null 2>&1 || fh_deb_mongo_arch_ok; fi
+  else command -v "$FEDHUB_MONGOD_BIN" >/dev/null 2>&1 || { fh_deb_mongo_arch_ok; fh_deb_mongo_version_guard; }; fi
   [ -n "$deb" ] || return 0
   abs=$(readlink -f "$deb")
   [ "$(dpkg-deb -f "$abs" Version 2>/dev/null || true)" = "$(fh_deb_installed_version)" ] && return 0
   fh_deb_java_dep_ok "$abs"
+}
+
+# ---- MongoDB's version and an existing database -------------------------------------
+# MongoDB opens a database only from its own major version or the one before,
+# and only once that one's featureCompatibilityVersion was raised. So when
+# mongod is missing (its package was removed) but its database folder is
+# still there, a reinstall must bring the MongoDB that made the folder, not
+# the newest this OS gets: fh_deb_mongo_version_guard picks that version, or
+# stops before anything is changed. FH_MONGO_REPO (fh_mongo_repo's format)
+# and FH_MONGO_KEEP (the version the database needs) carry the choice to
+# fh_deb_mongod.
+FH_MONGO_REPO=""
+FH_MONGO_KEEP=""
+FEDHUB_MONGO_REPO_URL="${FEDHUB_MONGO_REPO_URL:-https://repo.mongodb.org/apt}"
+
+# fh_deb_mongod_log -- mongod's log file (systemLog.path in MONGOD_CONF).
+fh_deb_mongod_log() {
+  local l
+  l=$(as_root sed -nE 's/^[[:space:]]+path:[[:space:]]*["'\'']?([^"'\''[:space:]]+).*/\1/p' "$MONGOD_CONF" 2>/dev/null | head -n 1 || true)
+  printf '%s' "${l:-${FEDHUB_MONGOD_LOG:-/var/log/mongodb/mongod.log}}"
+}
+
+# fh_mongo_repo_for VERSION -> fh_mongo_repo's line, for that MongoDB version.
+fh_mongo_repo_for() {
+  local repo ver suite
+  repo=$(fh_mongo_repo); ver=${repo%%$'\t'*}; suite=${repo#*$'\t'}
+  printf '%s\t%s' "$1" "${suite/\/mongodb-org\/$ver /\/mongodb-org\/$1 }"
+}
+
+# fh_mongo_repo_published LINE -- 0 if MongoDB's apt repository has that suite.
+fh_mongo_repo_published() {
+  local suite=${1#*$'\t'} dist path
+  dist=${suite%% *}; path=${suite#* }; path=${path%% *}
+  curl -fsSL -o /dev/null --max-time 30 "$FEDHUB_MONGO_REPO_URL/$dist/dists/$path/Release" 2>/dev/null
+}
+
+fh_deb_mongo_version_guard() {
+  local dir have new repo
+  FH_MONGO_REPO="" FH_MONGO_KEEP=""
+  dir=$(fh_old_db_dir)
+  as_root test -e "$dir/WiredTiger" || return 0
+  repo=$(fh_mongo_repo); new=${repo%%$'\t'*}
+  have=$(fh_db_dir_version "$dir" "$(fh_deb_mongod_log)")
+  if [ -z "$have" ]; then
+    die "MongoDB is not installed, but $dir holds a database, and nothing says which MongoDB made it. MongoDB $new (what this system gets) can only open a database from MongoDB $new or the version before it, so nothing was changed. If you know its version, write it (for example 7.0) to $dir/$FH_DB_NOTE and re-run. To start with an empty database instead (Federation Hub only keeps the last few days of mission updates there; certificates, partners and policies are elsewhere), move that folder aside (sudo mv $dir $dir.old), create an empty one owned by mongodb, and re-run."
+  fi
+  FH_MONGO_KEEP=$have
+  if [ "$have" = "$new" ]; then
+    ok "MongoDB: the database in $dir is from MongoDB $have, which this system gets"
+    return 0
+  fi
+  repo=$(fh_mongo_repo_for "$have")
+  if [[ "$have" =~ ^[0-9]+\.0$ ]] && fh_mongo_repo_published "$repo"; then
+    FH_MONGO_REPO=$repo
+    ok "MongoDB: the database in $dir is from MongoDB $have, so MongoDB $have is installed, not $new"
+    return 0
+  fi
+  die "MongoDB is not installed, but $dir holds a database made by MongoDB $have, and MongoDB publishes no $have packages for this system (it would get $new, which can't open it), so nothing was changed. Install MongoDB $have yourself and re-run, or move to MongoDB $new on a machine that still has $have (one major version at a time). To start with an empty database instead (Federation Hub only keeps the last few days of mission updates there), move that folder aside (sudo mv $dir $dir.old), create an empty one owned by mongodb, and re-run."
+}
+
+# fh_deb_db_note -- note the running mongod's version in its database folder
+# (fh_db_dir_version reads it when nothing else tells).
+fh_deb_db_note() {
+  local dir v t
+  dir=$(fh_old_db_dir)
+  as_root test -e "$dir/WiredTiger" || return 0
+  v=$("$FEDHUB_MONGOD_BIN" --version 2>/dev/null | sed -nE 's/^db version v([0-9]+\.[0-9]+).*/\1/p' | head -n 1 || true)
+  [ -n "$v" ] || return 0
+  [ "$(as_root cat "$dir/$FH_DB_NOTE" 2>/dev/null || true)" = "$v" ] && return 0
+  t=$(mktemp)
+  printf '%s\n' "$v" > "$t"
+  as_root install -m 644 "$t" "$dir/$FH_DB_NOTE" 2>/dev/null || true
+  rm -f "$t"
 }
 
 fh_deb_prereqs() {
@@ -223,13 +296,21 @@ fh_deb_prereqs() {
 }
 
 fh_deb_mongod() {
-  local repo ver suite key list tmp
+  local repo ver suite key list tmp f got
   if command -v "$FEDHUB_MONGOD_BIN" >/dev/null 2>&1; then
     ok "mongod present"
   else
-    repo=$(fh_mongo_repo); ver=${repo%%$'\t'*}; suite=${repo#*$'\t'}
+    repo=${FH_MONGO_REPO:-$(fh_mongo_repo)}; ver=${repo%%$'\t'*}; suite=${repo#*$'\t'}
     key="$KEYRING_DIR/mongodb-server-$ver.gpg"
     list="$APT_SOURCES_DIR/mongodb-org-$ver.list"
+    # The database needs this version: another MongoDB apt source (left by
+    # the removed package) would make apt install its newer one instead.
+    if [ -n "$FH_MONGO_KEEP" ]; then
+      for f in "$APT_SOURCES_DIR"/mongodb-org-*.list; do
+        [ -e "$f" ] && [ "$f" != "$list" ] \
+          && die "the database needs MongoDB $FH_MONGO_KEEP, but $f is another MongoDB apt source, and apt would install that version instead. Remove it (sudo rm $f) and re-run. Nothing was installed."
+      done
+    fi
     pkg_install curl gnupg ca-certificates || die "could not install curl/gnupg"
     if ! as_root test -s "$key"; then
       tmp=$(mktemp)
@@ -243,7 +324,11 @@ fh_deb_mongod() {
     printf 'deb [ arch=%s signed-by=%s ] https://repo.mongodb.org/apt/%s\n' "$(fh_deb_arch)" "$key" "$suite" \
       | fh_install_file 644 "$FH_ROOT_OWNER" "$list" && fixed "added the MongoDB $ver apt repository ($suite)"
     pkg_install mongodb-org || die "installing mongodb-org failed (output above). $(fh_mongo_cpu_note)"
-    fixed "installed MongoDB $ver"
+    got=$("$FEDHUB_MONGOD_BIN" --version 2>/dev/null | sed -nE 's/^db version v([0-9]+\.[0-9]+).*/\1/p' | head -n 1 || true)
+    if [ -n "$FH_MONGO_KEEP" ] && [ -n "$got" ] && [ "$got" != "$FH_MONGO_KEEP" ]; then
+      die "apt installed MongoDB $got, but the database in $(fh_old_db_dir) needs MongoDB $FH_MONGO_KEEP; mongod was not started. Remove it (sudo apt-get remove 'mongodb-org*'), check the MongoDB sources in $APT_SOURCES_DIR, and re-run."
+    fi
+    fixed "installed MongoDB ${got:-$ver}"
   fi
   fh_deb_mongo_kernel_dropin
   if [ "$HAS_SYSTEMD" = 1 ]; then
@@ -260,6 +345,7 @@ fh_deb_mongod() {
   else
     warn "no systemd: start mongod yourself (mongod --config $MONGOD_CONF)"
   fi
+  fh_deb_db_note
 }
 
 # fh_deb_package [DEB] -- install DEB unless that version is installed.

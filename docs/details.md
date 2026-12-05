@@ -231,6 +231,15 @@ version 4 or newer for the Docker release.
 A new release only opens the existing database if it brings the same MongoDB
 version. If not, the installer stops and says what to do.
 
+The same goes for the `.deb` hub. If MongoDB was removed but its database
+folder (`/var/lib/mongodb`) is still there, the installer finds out which
+MongoDB made it (from the folder's `diagnostic.data`, a
+`.c4raven-mongodb-version` note it leaves there, or mongod's log). It then
+installs that version rather than the newest, since MongoDB can't skip a
+major version. If MongoDB no longer publishes that version for your system,
+or nothing names the version, it stops before changing anything and says
+what to do.
+
 #### Virtual machines without AVX
 
 Current MongoDB needs a CPU with AVX, and a VM whose processor type is not

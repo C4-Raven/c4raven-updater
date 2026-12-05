@@ -290,8 +290,9 @@ fh_docker_mongo_version() {
 }
 
 # fh_docker_db_version_guard -- a new database container only opens an existing
-# folder with the MongoDB version that made it: the one noted in the folder,
-# else (hubs from before that note) the one of the release that was set up.
+# folder with the MongoDB version that made it: the one its diagnostic data or
+# the note in the folder names (fh_db_dir_version), else (hubs from before that
+# note) the one of the release that was set up.
 FH_DB_NOTE=.c4raven-mongodb-version
 fh_docker_db_version_guard() {
   local new old rel
@@ -299,7 +300,7 @@ fh_docker_db_version_guard() {
   as_root test -e "$FEDHUB_DOCKER_DB_DIR/WiredTiger" || return 0
   if fh_docker_exists container "$FH_DB_CONTAINER" && ! fh_ctr_is_mongo44 "$FH_DB_CONTAINER"; then return 0; fi
   new=$(fh_docker_mongo_version "$FH_VERSION")
-  old=$(as_root cat "$FEDHUB_DOCKER_DB_DIR/$FH_DB_NOTE" 2>/dev/null || true)
+  old=$(fh_db_dir_version "$FEDHUB_DOCKER_DB_DIR")
   for rel in $(answers_get RAVEN_FEDHUB_VERSION) $(fh_docker_setup_versions "$FH_VERSION" | tail -n 1); do
     [ -n "$old" ] && break
     if [ "$rel" = "$FH_VERSION" ]; then old=$new; else old=$(fh_docker_mongo_version "$rel"); fi

@@ -39,6 +39,44 @@ fh_old_db_dir() {
   printf '%s' "${d:-$FEDHUB_MONGO_DATA}"
 }
 
+# fh_db_dir_version DIR [LOG] -> the MongoDB (major.minor, e.g. 7.0) that last
+# opened the database in DIR, empty when nothing tells. MongoDB only opens a
+# database from its own or the previous major version (featureCompatibilityVersion),
+# so this is what a reinstall has to match. In order:
+#  1. DIR/diagnostic.data: mongod writes its buildInfo into every metrics
+#     file, so the newest one names the last mongod that ran on DIR;
+#  2. the note install-fedhub.sh leaves in DIR ($FH_DB_NOTE);
+#  3. the last "Build Info" line in mongod's log (LOG).
+FH_DB_DIR_VERSION_PY='
+import glob, os, re, sys
+d = sys.argv[1]
+files = glob.glob(os.path.join(d, "diagnostic.data", "metrics.*"))
+files.sort(key=lambda f: os.path.getmtime(f), reverse=True)
+# buildInfo is a BSON document whose first field is the string "version".
+pat = re.compile(rb"buildInfo\x00.{4}(?:.{0,64}?)\x02version\x00.{4}([0-9]+\.[0-9]+)\.[0-9]", re.S)
+for f in files[:4]:
+    try:
+        with open(f, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        continue
+    found = pat.findall(data)
+    if found:
+        print(found[-1].decode())
+        break
+'
+fh_db_dir_version() {
+  local d=$1 log=${2:-} v
+  as_root test -d "$d" || return 0
+  v=$(as_root python3 -I -c "$FH_DB_DIR_VERSION_PY" "$d" 2>/dev/null || true)
+  [ -n "$v" ] || v=$(as_root cat "$d/${FH_DB_NOTE:-.c4raven-mongodb-version}" 2>/dev/null | head -n 1 || true)
+  if [ -z "$v" ] && [ -n "$log" ]; then
+    v=$(as_root grep -oE '"buildInfo":\{"version":"[0-9]+\.[0-9]+' "$log" 2>/dev/null | tail -n 1 | grep -oE '[0-9]+\.[0-9]+$' || true)
+  fi
+  [[ "$v" =~ ^[0-9]+\.[0-9]+$ ]] && printf '%s' "$v"
+  return 0
+}
+
 # fh_mongo44_blocked -- 0 if the hub would need MongoDB 4.4 here but already
 # has a database from a newer MongoDB: the machine lost AVX, and only the admin
 # can say whether to give it back or to start again with an empty database

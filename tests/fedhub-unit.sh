@@ -34,7 +34,7 @@ new_env() {
   export APT_SOURCES_DIR=$T/etc/apt KEYRING_DIR=$T/keyrings YUM_REPOS_DIR=$T/etc/yum.repos.d
   export FEDHUB_MONGOD_BIN=fake-mongod FEDHUB_WAIT_SECS=4 FEDHUB_TTY=$T/no-tty
   export RAVEN_USER=$ME RAVEN_HOME=$T/raven RAVEN_ASSUME_SYSTEMD=1 NO_COLOR=1 RETRY_ATTEMPTS=1
-  export OS_RELEASE=$T/os-release RAVEN_FIREWALL_RECORD=$T/fw-record
+  export OS_RELEASE=$T/os-release RAVEN_FIREWALL_RECORD=$T/fw-record FEDHUB_MONGOD_LOG=$T/var/log/mongod.log
   unset RAVEN_FIREWALL_REOPEN
   printf 'flags\t\t: fpu sse2 avx avx2\n' > "$T/cpuinfo"
   unset RAVEN_FEDHUB_ENGINE RAVEN_FEDHUB_IMAGES RAVEN_OFFLINE_INSTALL
@@ -204,7 +204,9 @@ echo "apt-get $*" >> "$L/apt"
 for a in "$@"; do
   case "$a" in
     /*.deb) . "$T/fixture.sh"; make_fh_tree "$FEDHUB_ROOT"; b=${a##*/}; v=${b#takserver-fed-hub_}; echo "${v%_all.deb}" > "$ST/pkg-version" ;;
-    mongodb-org) printf '#!/bin/sh\nexit 0\n' > "$T/shims/fake-mongod"; chmod +x "$T/shims/fake-mongod" ;;
+    mongodb-org) # like apt: the newest version among the MongoDB sources
+                 v=$(cat "$ST/mongod-version" 2>/dev/null || ls "$APT_SOURCES_DIR" | sed -n 's/^mongodb-org-\(.*\)\.list$/\1/p' | sort -V | tail -n 1)
+                 printf '#!/bin/sh\n[ "$1" = --version ] && echo "db version v%s.4"\nexit 0\n' "$v" > "$T/shims/fake-mongod"; chmod +x "$T/shims/fake-mongod" ;;
     podman) ln -sf "$T/optbin/docker" "$T/shims/podman" ;;
   esac
 done
@@ -236,6 +238,7 @@ EOF
   cat > "$S/curl" <<'EOF'
 #!/bin/bash
 echo "curl $*" >> "$L/calls"
+case "$*" in *repo.mongodb.org*/Release*) [ -e "$ST/no-release" ] && exit 22 ;; esac
 while [ "$#" -gt 0 ]; do [ "$1" = -o ] && { echo key > "$2"; }; shift; done
 EOF
   cat > "$S/gpg" <<'EOF'
@@ -628,6 +631,85 @@ test_firewall_new_hub_resumed() {
   check "  ... 9100-9102 allowed" grep -q 'ufw allow 9100:9102/tcp' "$L/ufw"
 }
 
+# A database folder as MongoDB VERSION's mongod leaves it: WiredTiger, and a
+# diagnostic.data metrics file holding its buildInfo (BSON, as FTDC writes it).
+make_mongo_dir() {  # make_mongo_dir DIR [VERSION]
+  mkdir -p "$1/diagnostic.data"; touch "$1/WiredTiger"
+  [ -n "${2:-}" ] || return 0
+  python3 -I -c '
+import struct, sys
+def cstr(s): return s.encode() + b"\0"
+def string(k, v): v = v.encode() + b"\0"; return b"\x02" + cstr(k) + struct.pack("<i", len(v)) + v
+def doc(body): return struct.pack("<i", len(body) + 5) + body + b"\0"
+bi = doc(string("version", sys.argv[2] + ".14") + string("gitVersion", "0123abcd"))
+meta = doc(b"\x03" + cstr("buildInfo") + bi)
+sys.stdout.buffer.write(b"\x10type\0\0\0\0\0" + b"\x03" + cstr("doc") + meta)
+' "$1" "$2" > "$1/diagnostic.data/metrics.2026-12-01T00-00-00Z-00000"
+}
+
+test_db_dir_version() {
+  local d=$T/db
+  load_libs
+  make_mongo_dir "$d" 6.0
+  check "the version from diagnostic.data" test "$(fh_db_dir_version "$d")" = 6.0
+  make_mongo_dir "$T/db2" 7.0; touch -d '2020-01-01' "$d/diagnostic.data/metrics.2026-12-01T00-00-00Z-00000"
+  mv "$T/db2/diagnostic.data/metrics.2026-12-01T00-00-00Z-00000" "$d/diagnostic.data/metrics.2026-12-03T00-00-00Z-00000"
+  check "  ... the newest metrics file wins" test "$(fh_db_dir_version "$d")" = 7.0
+  rm -rf "$d/diagnostic.data"; echo 8.0 > "$d/.c4raven-mongodb-version"
+  check "else the note" test "$(fh_db_dir_version "$d")" = 8.0
+  rm "$d/.c4raven-mongodb-version"
+  printf '{"t":{"$date":"x"},"s":"I","msg":"Build Info","attr":{"buildInfo":{"version":"6.0.9","gitVersion":"x"}}}\n{"msg":"Build Info","attr":{"buildInfo":{"version":"7.0.2"}}}\n' > "$T/mongod.log"
+  check "else the last Build Info line of the log" test "$(fh_db_dir_version "$d" "$T/mongod.log")" = 7.0
+  check "else nothing" test -z "$(fh_db_dir_version "$d")"
+}
+
+test_deb_old_database_same_version() {
+  make_mongo_dir "$FEDHUB_MONGO_DATA" 8.0
+  deb_install; expect_rc 0 "mongod removed, its 8.0 database left: noble gets 8.0"
+  check "  ... the 8.0 repository" test -e "$APT_SOURCES_DIR/mongodb-org-8.0.list"
+  check "  ... noted in the folder" grep -qx 8.0 "$FEDHUB_MONGO_DATA/.c4raven-mongodb-version"
+}
+
+test_deb_old_database_older_version() {
+  set_os ubuntu jammy
+  make_mongo_dir "$FEDHUB_MONGO_DATA" 6.0
+  deb_install; expect_rc 0 "jammy, a MongoDB 6.0 database left: installs 6.0, not 7.0"
+  check "  ... the 6.0 repository" grep -q 'jammy/mongodb-org/6.0 multiverse' "$APT_SOURCES_DIR/mongodb-org-6.0.list"
+  check "  ... not 7.0's" test ! -e "$APT_SOURCES_DIR/mongodb-org-7.0.list"
+  check "  ... its key" grep -q 'pgp.mongodb.com/server-6.0.asc' "$L/calls"
+  check "  ... says why" grep -q 'from MongoDB 6.0, so MongoDB 6.0 is installed' <<< "$OUT"
+  check "  ... noted in the folder" grep -qx 6.0 "$FEDHUB_MONGO_DATA/.c4raven-mongodb-version"
+}
+
+test_deb_old_database_unpublished() {
+  make_mongo_dir "$FEDHUB_MONGO_DATA" 6.0; touch "$ST/no-release"
+  deb_install; expect_rc 1 "noble, a MongoDB 6.0 database, no 6.0 packages for noble: stops"
+  check "  ... says so" grep -q 'publishes no 6.0 packages for this system' <<< "$OUT"
+  check "  ... nothing installed" bash -c '! grep -q "mongodb-org\|\.deb" "$1" 2>/dev/null' _ "$L/apt"
+}
+
+test_deb_old_database_unknown() {
+  make_mongo_dir "$FEDHUB_MONGO_DATA"
+  deb_install; expect_rc 1 "a database nothing names the version of: stops"
+  check "  ... says how to name it" grep -q "$FEDHUB_MONGO_DATA/.c4raven-mongodb-version" <<< "$OUT"
+  check "  ... nothing installed" test ! -s "$L/apt"
+  echo 8.0 > "$FEDHUB_MONGO_DATA/.c4raven-mongodb-version"
+  deb_install; expect_rc 0 "  ... once named, installs"
+}
+
+test_deb_old_database_stale_source() {
+  set_os ubuntu jammy
+  make_mongo_dir "$FEDHUB_MONGO_DATA" 6.0
+  mkdir -p "$APT_SOURCES_DIR"; echo 'deb x jammy/mongodb-org/7.0 multiverse' > "$APT_SOURCES_DIR/mongodb-org-7.0.list"
+  deb_install; expect_rc 1 "another MongoDB apt source left behind: stops"
+  check "  ... names it" grep -q "mongodb-org-7.0.list is another MongoDB apt source" <<< "$OUT"
+  check "  ... mongodb-org not installed" bash -c '! grep -qw mongodb-org "$1" 2>/dev/null' _ "$L/apt"
+  rm "$APT_SOURCES_DIR/mongodb-org-7.0.list"; echo 7.0 > "$ST/mongod-version"
+  deb_install; expect_rc 1 "apt still brings another version: stops before starting it"
+  check "  ... says so" grep -q 'apt installed MongoDB 7.0, but the database' <<< "$OUT"
+  check "  ... mongod not started" test ! -e "$ST/active/mongod"
+}
+
 test_check_not_installed() {
   run_fh --check; expect_rc 3 "--check on a server without Federation Hub"
   check "says not installed" grep -q "not installed" <<< "$OUT"
@@ -835,6 +917,12 @@ t unencrypted_key     test_unencrypted_key_refresh
 t host_change         test_host_change
 t resolve_host        test_resolve_host
 t firewall_failure    test_firewall_failure
+t db_dir_version      test_db_dir_version
+t deb_db_same         test_deb_old_database_same_version
+t deb_db_older        test_deb_old_database_older_version
+t deb_db_unpublished  test_deb_old_database_unpublished
+t deb_db_unknown      test_deb_old_database_unknown
+t deb_db_stale_source test_deb_old_database_stale_source
 t firewall_record     test_firewall_record
 t firewall_resumed    test_firewall_new_hub_resumed
 t existing_certs      test_existing_certs_no_passwords

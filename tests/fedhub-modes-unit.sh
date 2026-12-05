@@ -48,7 +48,7 @@ new_env() {
   export FH_PODMAN_HELPERS=$T/podman-helpers
   set_cpu avx
   export RAVEN_USER=$ME RAVEN_HOME=$T/raven RAVEN_ASSUME_SYSTEMD=1 NO_COLOR=1 RETRY_ATTEMPTS=1
-  export OS_RELEASE=$T/os-release RAVEN_FIREWALL_RECORD=$T/fw-record
+  export OS_RELEASE=$T/os-release RAVEN_FIREWALL_RECORD=$T/fw-record FEDHUB_MONGOD_LOG=$T/var/log/mongod.log
   unset RAVEN_FIREWALL_REOPEN
   write_shims
   set_os ubuntu noble
