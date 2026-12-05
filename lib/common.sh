@@ -649,6 +649,17 @@ SETUP_REPO_RAW_AUTO=0
 [ -n "${SETUP_REPO_RAW:-}" ] || SETUP_REPO_RAW_AUTO=1
 SETUP_REPO_RAW="${SETUP_REPO_RAW:-$SETUP_REPO_RAW_BASE/master}"
 
+# python_floor_ok OWNER PYTHON -- 0 if PYTHON, run as OWNER, is in
+# c4raven-server's range (python = ">=3.11.5, <3.15"); 1 if it is outside it,
+# 2 if it is not there. PY_FLOOR_VERSION: the version it reported.
+PY_FLOOR_VERSION=""
+python_floor_ok() {
+  PY_FLOOR_VERSION=""
+  as_user "$1" test -x "$2" 2>/dev/null || as_user "$1" bash -c 'command -v "$1"' _ "$2" >/dev/null 2>&1 || return 2
+  PY_FLOOR_VERSION=$(as_user "$1" "$2" -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])' 2>/dev/null) || return 1
+  as_user "$1" "$2" -c 'import sys; sys.exit(0 if (3, 11, 5) <= sys.version_info[:3] and sys.version_info[:2] < (3, 15) else 1)' 2>/dev/null
+}
+
 # setup_repo_pin RELEASE -- fetch the installer's files (lib/distro.sh,
 # mediamtx.yml, seed_admin.py, nginx templates, the X-Ssl-Cert patcher,
 # Poetry's hashed requirements) from the c4raven-server-setup commit tagged

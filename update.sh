@@ -189,6 +189,25 @@ if [[ "$SKIP_BACKEND" != 1 ]]; then
         || die "Can't reach $SERVER_REPO (after retries). Check this server's internet access / DNS / proxy and re-run; nothing has been changed."
 fi
 
+# ---- Python --------------------------------------------------------------------
+# c4raven-server needs Python 3.11.5 or newer (below 3.15) since 2.5.25. Ask
+# the venv the backend runs in (the system Python it was made from, if it is
+# gone) before anything changes: on Ubuntu 22.04 (3.10) or Debian 12 (3.11.2)
+# the new code could not be installed, and the checkout must not move to it.
+if [[ "$SKIP_BACKEND" != 1 ]]; then
+    PYCHECK="$PYTHON"
+    if ! as_app test -x "$PYCHECK"; then
+        PYCHECK=python3
+        [[ "$DISTRO_FAMILY" == rhel ]] && PYCHECK=python3.12
+    fi
+    rc=0; python_floor_ok "$APP_OWNER" "$PYCHECK" || rc=$?
+    case "$rc" in
+        0) ok "Python $PY_FLOOR_VERSION ($PYCHECK)" ;;
+        2) die "No Python to check ($PYTHON is missing, and so is $PYCHECK). Run ./finish-install.sh first. Nothing has been changed." ;;
+        *) die "This server's Python is ${PY_FLOOR_VERSION:-unreadable} ($PYCHECK); Raven 2.5.25 and later need 3.11.5 or newer (below 3.15). Ubuntu 22.04 (3.10) and Debian 12 (3.11.2) are too old: move the server to Ubuntu 24.04 or newer, or Rocky/Alma/RHEL 9. Nothing has been changed; the server keeps running the code it has." ;;
+    esac
+fi
+
 # ---- backups -----------------------------------------------------------------
 PREV_COMMIT="$(as_app git -C "$SERVER_SRC_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 PREV_UI_COMMIT="$(as_app git -C "$UI_SRC_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
