@@ -83,6 +83,7 @@ el_setup() {
   fi
   # shellcheck disable=SC2016  # expanded by the inner shell
   as_root env WEBROOT="$WEBROOT" DATA_DIR="$DATA_DIR" APP_HOME="$APP_HOME" \
+    RAVEN_FIREWALL_REOPEN="${RAVEN_FIREWALL_REOPEN:-0}" ${RAVEN_FIREWALL_RECORD:+RAVEN_FIREWALL_RECORD="$RAVEN_FIREWALL_RECORD"} \
     bash -c '. "$0"; detect_distro || true; '"$1" "$EL_SHIM"
 }
 
@@ -352,7 +353,10 @@ done
   && { as_root rm -f "$NGINX_SITES_ENABLED_DIR/default"; NGINX_CHANGED=1; fixed "disabled the distro's default nginx site"; }
 # Rocky/RHEL: the stock site in nginx.conf, SELinux (nginx may not reach the
 # backend, bind our ports or read the certificates without it) and firewalld.
-# The ports are install.sh's list.
+# The ports are install.sh's list. firewall_open only opens the ones it never
+# opened before: one an admin closed stays closed (RAVEN_FIREWALL_REOPEN=1
+# opens them all again), and so do the closed ones of an install from before
+# it kept a record of them.
 nginx_conf_was="$(as_root cksum "$NGINX_CONF")"
 # shellcheck disable=SC2016  # expanded by the inner shell
 el_setup 'nginx_disable_default_site

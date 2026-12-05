@@ -34,7 +34,8 @@ new_env() {
   export APT_SOURCES_DIR=$T/etc/apt KEYRING_DIR=$T/keyrings YUM_REPOS_DIR=$T/etc/yum.repos.d
   export FEDHUB_MONGOD_BIN=fake-mongod FEDHUB_WAIT_SECS=4 FEDHUB_TTY=$T/no-tty
   export RAVEN_USER=$ME RAVEN_HOME=$T/raven RAVEN_ASSUME_SYSTEMD=1 NO_COLOR=1 RETRY_ATTEMPTS=1
-  export OS_RELEASE=$T/os-release
+  export OS_RELEASE=$T/os-release RAVEN_FIREWALL_RECORD=$T/fw-record
+  unset RAVEN_FIREWALL_REOPEN
   printf 'flags\t\t: fpu sse2 avx avx2\n' > "$T/cpuinfo"
   unset RAVEN_FEDHUB_ENGINE RAVEN_FEDHUB_IMAGES RAVEN_OFFLINE_INSTALL
   export FEDHUB_MONGO44_BASE=$T/var/lib/fedhub-mongodb44 FEDHUB_MONGO_DATA=$T/var/lib/mongodb FH_PODMAN_HELPERS=$T/podman-helpers
@@ -588,12 +589,43 @@ test_firewall_failure() {
   local out
   touch "$ST/ufw-active"
   printf '#!/bin/bash\ncase "$1" in status) echo "Status: active" ;; allow) exit 1 ;; esac\n' > "$T/shims/ufw"
-  out=$(load_libs; set -e; fh_firewall 2>&1; echo reached)
+  out=$(load_libs; set -e; RAVEN_FIREWALL_REOPEN=1 fh_firewall 2>&1; echo reached)
   check "a failing ufw allow only warns (set -e caller continues)" bash -c 'grep -q reached <<< "$1" && grep -q "warn:.*ufw allow" <<< "$1"' _ "$out"
   rm -f "$T/shims/ufw"
   printf '#!/bin/bash\ncase "$1" in --state) exit 0 ;; --reload) exit 1 ;; *) case "$*" in *query-port*) exit 1 ;; esac; exit 0 ;; esac\n' > "$T/shims/firewall-cmd"
-  out=$(load_libs; set -e; fh_firewall 2>&1; echo reached)
-  check "a failing firewalld reload only warns" bash -c 'grep -q reached <<< "$1" && grep -q "warn:.*firewalld" <<< "$1"' _ "$out"
+  out=$(load_libs; set -e; RAVEN_FIREWALL_REOPEN=1 fh_firewall 2>&1; echo reached)
+  check "a failing firewalld reload only warns" bash -c 'grep -q reached <<< "$1" && grep -q "warn:.*firewalld: opening" <<< "$1"' _ "$out"
+  check "  ... and records nothing" test ! -e "$RAVEN_FIREWALL_RECORD"
+}
+
+test_firewall_record() {
+  deb_install; expect_rc 0 "new hub, ufw on"
+  check "  ... 9100-9102 allowed" grep -q 'ufw allow 9100:9102/tcp' "$L/ufw"
+  check "  ... and recorded" grep -qx '9100-9102/tcp' "$RAVEN_FIREWALL_RECORD"
+  rm -f "$ST/ufw-rules"; : > "$L/ufw"     # the admin deletes the rule
+  run_fh; expect_rc 0 "re-run after the admin closed 9100-9102"
+  check "  ... not reopened" bash -c '! grep -q "ufw allow" "$1"' _ "$L/ufw"
+  check "  ... says so" grep -q 'left closed' <<< "$OUT"
+  RAVEN_FIREWALL_REOPEN=1 run_fh; expect_rc 0 "RAVEN_FIREWALL_REOPEN=1"
+  check "  ... reopens it" grep -q 'ufw allow 9100:9102/tcp' "$L/ufw"
+  # A hub from before the record (no record, no "open" answer).
+  rm -f "$ST/ufw-rules" "$RAVEN_FIREWALL_RECORD"; : > "$L/ufw"
+  sed -i '/^RAVEN_FEDHUB_FIREWALL=/d' "$RAVEN_HOME/.install-answers"
+  run_fh; expect_rc 0 "an older hub, port closed"
+  check "  ... not opened" bash -c '! grep -q "ufw allow" "$1"' _ "$L/ufw"
+  check "  ... says it can't tell" grep -q "can't tell whether an admin closed it" <<< "$OUT"
+  check "  ... recorded, so it stays closed" grep -qx '9100-9102/tcp' "$RAVEN_FIREWALL_RECORD"
+}
+
+test_firewall_new_hub_resumed() {
+  # A new hub whose first run stopped before the firewall step: the re-run
+  # still opens the ports.
+  touch "$ST/ufw-active"
+  DEB=$(make_deb "$HOME/Downloads" 5.8-RELEASE75)
+  printf 'RAVEN_FEDHUB_FIREWALL=open\n' > "$RAVEN_HOME/.install-answers"
+  echo 5.8-RELEASE75 > "$ST/pkg-version"; make_fh_tree "$FEDHUB_ROOT"
+  run_fh; expect_rc 0 "resumed new hub"
+  check "  ... 9100-9102 allowed" grep -q 'ufw allow 9100:9102/tcp' "$L/ufw"
 }
 
 test_check_not_installed() {
@@ -803,6 +835,8 @@ t unencrypted_key     test_unencrypted_key_refresh
 t host_change         test_host_change
 t resolve_host        test_resolve_host
 t firewall_failure    test_firewall_failure
+t firewall_record     test_firewall_record
+t firewall_resumed    test_firewall_new_hub_resumed
 t existing_certs      test_existing_certs_no_passwords
 t docker_rhel_e2e     test_docker_rhel_e2e
 t legacy              test_legacy_check_only

@@ -31,7 +31,9 @@
 # Environment: RAVEN_FEDHUB_ARTIFACT (or RAVEN_FEDHUB_DEB), RAVEN_DOMAIN (host),
 # RAVEN_USER (raven), RAVEN_HOME (/crw/raven, or /opt/raven), RAVEN_DATA_DIR ($RAVEN_HOME/data),
 # RAVEN_VENV, RAVEN_FEDHUB_ENGINE (docker or podman, for a new hub; an existing one keeps its own),
-# RAVEN_FEDHUB_NEW_DATABASE=1 (the CPU lost AVX: leave the old database, start an empty one). Skip (do nothing, exit 2): RAVEN_FEDHUB_SKIP=1, or
+# RAVEN_FEDHUB_NEW_DATABASE=1 (the CPU lost AVX: leave the old database, start an empty one),
+# RAVEN_FIREWALL_REOPEN=1 (open 9100-9102/tcp again after they were closed),
+# RAVEN_FIREWALL_RECORD (/var/lib/c4raven-server/firewall-opened). Skip (do nothing, exit 2): RAVEN_FEDHUB_SKIP=1, or
 # RAVEN_FEDHUB_ARTIFACT / RAVEN_FEDHUB_DEB set to an empty value.
 #
 # Exit: 0 installed and connected (or already was), 2 skipped (declined,
@@ -39,7 +41,7 @@
 #
 # Every step checks first and only does what is missing, so after a failure
 # just run it again. Answers are remembered in $RAVEN_HOME/.install-answers
-# (RAVEN_FEDHUB_MODE, _HOST, _VERSION, _ENGINE, _DECLINED).
+# (RAVEN_FEDHUB_MODE, _HOST, _VERSION, _ENGINE, _FIREWALL, _DECLINED).
 set -euo pipefail
 
 # Before anything else (CI runs install.sh with these set). Same precedence as
@@ -276,6 +278,9 @@ fh_main() {
     echo "Finishing the existing $MODE install of Federation Hub."
   fi
 
+  # A new hub: its firewall ports get opened (fh_firewall), also by a re-run
+  # after this one stops halfway. An existing hub's never get reopened.
+  [ "$FH_RESUMABLE" = 1 ] || answers_set RAVEN_FEDHUB_FIREWALL open
   fh_resolve_host
   answers_set RAVEN_FEDHUB_MODE "$MODE"
   answers_set RAVEN_FEDHUB_HOST "$HOST"

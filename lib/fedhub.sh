@@ -1060,24 +1060,61 @@ fh_protect_configs() {
 }
 
 # fh_firewall -- open 9100-9102/tcp in a firewall that is already on. Never
-# turns one on, and a failure only warns.
+# turns one on, and a failure only warns. Nor does it reopen the ports after
+# an admin closed them: the ports Raven has opened are kept in a record
+# ($RAVEN_FIREWALL_RECORD, shared with the installer's lib/distro.sh), and a
+# port in it that is closed now stays closed. A port not in the record is only
+# opened for a new hub (RAVEN_FEDHUB_FIREWALL=open in the answers file, set by
+# the run that started it): a hub from before the record may have had them
+# closed on purpose, so it gets a note instead. RAVEN_FIREWALL_REOPEN=1 opens
+# them whatever the record says.
+FH_FW_PORT=9100-9102/tcp
+fh_fw_record_file() { printf '%s' "${RAVEN_FIREWALL_RECORD:-/var/lib/c4raven-server/firewall-opened}"; }
+fh_fw_recorded() { as_root grep -qxF "$FH_FW_PORT" "$(fh_fw_record_file)" 2>/dev/null; }
+fh_fw_record() {
+  local f tmp
+  f=$(fh_fw_record_file)
+  fh_fw_recorded && return 0
+  tmp=$(mktemp)
+  { as_root cat "$f" 2>/dev/null || true; printf '%s\n' "$FH_FW_PORT"; } > "$tmp"
+  as_root mkdir -p "$(dirname "$f")" && as_root install -m 644 "$tmp" "$f" \
+    || warn "could not write $f (the record of the firewall ports Raven opened)"
+  rm -f "$tmp"
+}
+# fh_fw_may_open -- 0 when the closed port is to be opened; else says why not.
+fh_fw_may_open() {
+  local how=$1
+  [ "${RAVEN_FIREWALL_REOPEN:-0}" = 1 ] && return 0
+  if fh_fw_recorded; then
+    warn "$FH_FW_PORT is closed in $how, after Raven opened it, so it was left closed (Federation Hub's partners and admin console can't reach the hub). To open it again: RAVEN_FIREWALL_REOPEN=1 $FH_SELF"
+    return 1
+  fi
+  [ "$(answers_get RAVEN_FEDHUB_FIREWALL)" = open ] && return 0
+  warn "$FH_FW_PORT is closed in $how. This hub is older than the record of the ports Raven opened, so it can't tell whether an admin closed it, and left it closed. If partners or the admin console should reach the hub: RAVEN_FIREWALL_REOPEN=1 $FH_SELF"
+  fh_fw_record
+  return 1
+}
 fh_firewall() {
   local st=""
   # Captured first: `ufw status | grep -q` can fail under pipefail (SIGPIPE).
   command -v ufw >/dev/null 2>&1 && st=$(as_root ufw status 2>/dev/null || true)
   if grep -q '^Status: active' <<< "$st"; then
     if grep -qE '^9100:9102/tcp +ALLOW' <<< "$st"; then
-      ok "ufw already allows 9100-9102/tcp"
+      ok "ufw already allows 9100-9102/tcp"; fh_fw_record
+    elif ! fh_fw_may_open ufw; then
+      :
     elif as_root ufw allow 9100:9102/tcp >/dev/null; then
-      fixed "ufw: allowed 9100-9102/tcp"
+      fixed "ufw: allowed 9100-9102/tcp"; fh_fw_record
     else
       warn "ufw allow 9100:9102/tcp failed; open 9100-9102/tcp yourself: sudo ufw allow 9100:9102/tcp"
     fi
   elif command -v firewall-cmd >/dev/null 2>&1 && as_root firewall-cmd --state >/dev/null 2>&1; then
     if as_root firewall-cmd --permanent --query-port=9100-9102/tcp >/dev/null 2>&1; then
-      ok "firewalld already allows 9100-9102/tcp"
+      ok "firewalld already allows 9100-9102/tcp"; fh_fw_record
+    elif ! fh_fw_may_open firewalld; then
+      :
     elif as_root firewall-cmd --permanent --add-port=9100-9102/tcp >/dev/null && as_root firewall-cmd --reload >/dev/null; then
-      fixed "firewalld: opened 9100-9102/tcp"
+      fixed "firewalld: opened 9100-9102/tcp"; fh_fw_record
       # The reload can drop podman's own forwarding rules: put them back.
       if [ "${MODE:-}" = docker ] && [ "$FH_ENGINE" = podman ]; then as_root podman network reload --all >/dev/null 2>&1 || true; fi
     else

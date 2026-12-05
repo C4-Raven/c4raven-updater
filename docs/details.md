@@ -308,7 +308,10 @@ Every step checks first and only does what is missing:
   certificate, and the certificate Raven connects with
 - the hub's own CA added to the active federation policy (without this the
   hub refuses Raven's connection)
-- firewall ports 9100-9102/tcp, if ufw or firewalld is on
+- firewall ports 9100-9102/tcp, if ufw or firewalld is on. Only for a new
+  hub: if you close them later, later runs leave them closed and say so
+  (`RAVEN_FIREWALL_REOPEN=1 ./install-fedhub.sh` opens them again). The
+  ports Raven opened are listed in `/var/lib/c4raven-server/firewall-opened`.
 - Raven's side: the `RAVEN_FEDHUB_*` settings in `config.yml`, a copy of
   the certificates in the data directory, and `fedhub_bridge.service`
 
