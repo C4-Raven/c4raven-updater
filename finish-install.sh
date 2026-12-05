@@ -79,10 +79,15 @@ install_poetry() {
   local py=$1 reqs rc=0
   reqs="$(mktemp)"
   # Releases before 2.5.25 have no such file: then master's (it is still
-  # checked: pip refuses anything its hashes do not match).
+  # checked: pip refuses anything its hashes do not match). A local
+  # SETUP_REPO_RAW (file://, an older setup checkout) without it gets
+  # GitHub's copy for this release (setup_repo_pinned_raw), then master's.
+  local pinned=""
+  [[ "$SETUP_REPO_RAW" == file://* ]] && pinned=$(setup_repo_pinned_raw "$APP_HOME/c4raven-server" "$APP_USER")
   if ! cat /usr/share/c4raven-server/lib/poetry-requirements.txt > "$reqs" 2>/dev/null \
      && ! retry curl -fsSL "$SETUP_REPO_RAW/lib/poetry-requirements.txt" -o "$reqs" \
-     && ! { [[ "$SETUP_REPO_RAW" == "$SETUP_REPO_RAW_BASE"/* ]] \
+     && ! { [ -n "$pinned" ] && retry curl -fsSL "$pinned/lib/poetry-requirements.txt" -o "$reqs"; } \
+     && ! { { [[ "$SETUP_REPO_RAW" == "$SETUP_REPO_RAW_BASE"/* ]] || [ -n "$pinned" ]; } \
             && retry curl -fsSL "$SETUP_REPO_RAW_BASE/master/lib/poetry-requirements.txt" -o "$reqs"; }; then
     rm -f "$reqs"; warn "could not fetch lib/poetry-requirements.txt from $SETUP_REPO_RAW"; return 1
   fi

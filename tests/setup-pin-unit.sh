@@ -110,6 +110,32 @@ check "RAVEN_OFFLINE_INSTALL=1: GitHub is not asked, master" \
 check "ls-remote gives up quickly (15 s, and on a stalled connection)" \
   bash -c 'grep -q "SETUP_REPO_PIN_TIMEOUT:-15" "$1" && grep -q "http.lowSpeedTime=10" "$1"' _ "$REPO/lib/common.sh"
 
+echo "== install_poetry: a local SETUP_REPO_RAW without the file"
+sed -n '/^install_poetry() {/,/^}/p' "$REPO/finish-install.sh" > "$T/ip.sh"
+mkdir -p "$T/app"; git clone -q "$T/server" "$T/app/c4raven-server"
+# curl: only GitHub's copy for the pinned commit (or master, if asked) exists.
+ipr() {  # ipr SETUP_REPO_RAW [VAR=VAL...] -> the URLs tried, and what was installed
+  local raw=$1; shift
+  env TT="$T" SETUP_REPO_PIN_FLOOR=2.5.0 "$@" bash -c '
+    . "$1/lib/common.sh" >/dev/null 2>&1
+    SETUP_REPO_RAW=$2; SETUP_REPO_RAW_AUTO=0; APP_HOME=$3; APP_USER=$4
+    curl() { local o u; while [ "$#" -gt 0 ]; do case "$1" in -o) o=$2; shift ;; -*) ;; *) u=$1 ;; esac; shift; done
+      echo "tried $u"
+      case "$u" in "${GOOD:-none}"/lib/poetry-requirements.txt) printf "poetry==2.2.1 --hash=sha256:%064d\n" 0 > "$o" ;; *) return 22 ;; esac; }
+    retry() { "$@"; }
+    as_app_sh() { case "$1" in *"cat > "*) cat > "$TT/req"; echo "stored $(head -c 13 "$TT/req")" ;; *) echo "pip ran" ;; esac; }
+    q() { printf %q "$1"; }
+    . "$5/ip.sh"
+    rc=0; install_poetry python3 || rc=$?; echo "rc=$rc"' _ "$REPO" "$raw" "$T/app" "$ME" "$T" 2>&1
+}
+out=$(ipr file:///nowhere GOOD="$BASE/$C25")
+check "file:// without the file: GitHub's copy for this release (v2.5.25)" \
+  bash -c 'grep -q "^tried $2/$3/lib/poetry-requirements.txt" <<< "$1" && grep -q "^rc=0" <<< "$1" && grep -q "stored poetry==2.2.1" <<< "$1"' _ "$out" "$BASE" "$C25"
+out=$(ipr file:///nowhere GOOD="$BASE/master" SETUP_REPO_GIT="$T/nowhere.git")
+check "  ... no pinned copy: master's" bash -c 'grep -q "^tried $2/master/lib/poetry-requirements.txt" <<< "$1" && grep -q "^rc=0" <<< "$1"' _ "$out" "$BASE"
+out=$(ipr https://example.invalid/raw GOOD=none)
+check "another non-GitHub SETUP_REPO_RAW: no GitHub fallback" bash -c '! grep -q "raw.githubusercontent" <<< "$1" && grep -q "^rc=1" <<< "$1"' _ "$out"
+
 echo "== the scripts use it"
 check "update.sh pins before the nginx fixes (raven/legacy)" \
   bash -c 'grep -B1 "^    nginx_harden || true" "$1" | grep -q "setup_repo_pin_checkout"' _ "$REPO/update.sh"

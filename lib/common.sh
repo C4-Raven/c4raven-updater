@@ -722,6 +722,19 @@ setup_repo_pin_checkout() {
   setup_repo_pin "$(as_user "$2" git -C "$1" describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)"
 }
 
+# setup_repo_pinned_raw DIR OWNER -> the setup repo's raw URL on GitHub for
+# the release the c4raven-server checkout DIR is at (setup_repo_pin's choice:
+# that release's commit, or master), whatever SETUP_REPO_RAW is set to. For
+# a file the admin's own SETUP_REPO_RAW (a local checkout) does not have.
+setup_repo_pinned_raw() {
+  (
+    SETUP_REPO_RAW_AUTO=1
+    SETUP_REPO_RAW="$SETUP_REPO_RAW_BASE/master"
+    setup_repo_pin_checkout "$1" "$2" >&2
+    printf '%s' "$SETUP_REPO_RAW"
+  )
+}
+
 # setup_repo_pin_venv PYTHON OWNER -- for the offline layout (a venv from the
 # offline package, no checkout): such a server usually has no internet, so
 # GitHub is not asked; with SETUP_REPO_PIN_OFFLINE=1 it is, for the installed
