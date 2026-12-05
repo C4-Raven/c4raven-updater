@@ -169,9 +169,12 @@ echo "The login tests below use: $LOGIN_USER"
 # Browser-like login: GET /api/login for the CSRF token, POST the
 # credentials as JSON, then GET /api/me with the session cookie.
 login_test() {
-  python3 - "$1" "$2" "$LOGIN_USER" "$LOGIN_PASS" <<'EOF'
-import http.cookiejar, json, ssl, sys, urllib.request, urllib.error
-base, host, user, pw = sys.argv[1:5]
+  # The password goes through the environment, not argv, which ps shows
+  # to every user on the machine.
+  DIAG_LOGIN_PASS="$LOGIN_PASS" python3 - "$1" "$2" "$LOGIN_USER" <<'EOF'
+import http.cookiejar, json, os, ssl, sys, urllib.request, urllib.error
+base, host, user = sys.argv[1:4]
+pw = os.environ.pop("DIAG_LOGIN_PASS", "")
 ctx = ssl._create_unverified_context()
 jar = http.cookiejar.CookieJar()
 op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar),

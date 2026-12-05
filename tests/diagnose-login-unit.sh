@@ -60,6 +60,21 @@ out=$(hint "$T/opt/raven" 0)
 check "runs the venv's flask, with the data folder" \
   grep -qF "sudo -u raven -H bash -lc 'cd $T/opt/raven/data && FLASK_APP=raven.app RAVEN_DATA_FOLDER=$T/opt/raven/data $T/opt/raven/venv/bin/flask raven create-admin'" <<< "$out"
 
+echo "== the login test's password"
+sed -n '/^login_test() {/,/^}/p' "$REPO/diagnose-login.sh" > "$T/login.sh"
+mkdir -p "$T/pyshim"
+# python3 stand-in: notes its argv and whether the password reached it.
+cat > "$T/pyshim/python3" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$@" > "$T/py-argv"
+printf '%s' "${DIAG_LOGIN_PASS:-}" > "$T/py-env"
+cat > /dev/null
+EOF
+chmod +x "$T/pyshim/python3"
+PATH="$T/pyshim:$PATH" LOGIN_USER=Admin LOGIN_PASS='s3cret-Pa55' bash -c '. "$1"; login_test https://127.0.0.1:1 ""' _ "$T/login.sh" >/dev/null 2>&1
+check "the password is not on python3's command line (ps shows it)" bash -c '[ -s "$1" ] && ! grep -q "s3cret-Pa55" "$1"' _ "$T/py-argv"
+check "  ... it reaches python3 through the environment" test "$(cat "$T/py-env")" = s3cret-Pa55
+
 echo
 echo "diagnose-login-unit: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
