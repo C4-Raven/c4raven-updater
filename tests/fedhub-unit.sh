@@ -239,10 +239,24 @@ EOF
 #!/bin/bash
 echo "curl $*" >> "$L/calls"
 case "$*" in *repo.mongodb.org*/Release*) [ -e "$ST/no-release" ] && exit 22 ;; esac
-while [ "$#" -gt 0 ]; do [ "$1" = -o ] && { echo key > "$2"; }; shift; done
+all="$*"; while [ "$#" -gt 0 ]; do [ "$1" = -o ] && { echo "key $all" > "$2"; }; shift; done
 EOF
   cat > "$S/gpg" <<'EOF'
 #!/bin/bash
+# --show-keys: the fingerprint of the MongoDB key curl "downloaded" (its URL is in the file).
+case " $* " in
+  *" --show-keys "*)
+    f=${!#}
+    [ -e "$ST/bad-mongo-key" ] && { echo "fpr:::::::::0000000000000000000000000000000000000000:"; exit 0; }
+    case "$(cat "$f")" in
+      *server-6.0*) p=39BD841E4BE5FB195A65400E6A26B1AE64C3C388 ;;
+      *server-7.0*) p=E58830201F7DD82CD808AA84160D26BB1785BA38 ;;
+      *server-8.0*) p=4B0752C1BCA238C0B4EE14DC41DE058A4E7DCA05 ;;
+      *) p="" ;;
+    esac
+    [ -z "$p" ] || echo "fpr:::::::::$p:"
+    exit 0 ;;
+esac
 while [ "$#" -gt 0 ]; do [ "$1" = -o ] && { echo gpg > "$2"; }; shift; done
 EOF
   cat > "$S/ufw" <<'EOF'
@@ -710,6 +724,15 @@ test_deb_old_database_stale_source() {
   check "  ... mongod not started" test ! -e "$ST/active/mongod"
 }
 
+test_deb_mongo_key_pinned() {
+  touch "$ST/bad-mongo-key"
+  deb_install; expect_rc 1 "MongoDB's key with another fingerprint: stops"
+  check "  ... says so" grep -q 'is not the one expected' <<< "$OUT"
+  check "  ... no key, no repository" bash -c '! ls "$1"/mongodb-server-* "$2"/mongodb-org-* 2>/dev/null' _ "$KEYRING_DIR" "$APT_SOURCES_DIR"
+  rm "$ST/bad-mongo-key"
+  deb_install; expect_rc 0 "the right key: installs"
+}
+
 test_check_not_installed() {
   run_fh --check; expect_rc 3 "--check on a server without Federation Hub"
   check "says not installed" grep -q "not installed" <<< "$OUT"
@@ -918,6 +941,7 @@ t host_change         test_host_change
 t resolve_host        test_resolve_host
 t firewall_failure    test_firewall_failure
 t db_dir_version      test_db_dir_version
+t deb_mongo_key       test_deb_mongo_key_pinned
 t deb_db_same         test_deb_old_database_same_version
 t deb_db_older        test_deb_old_database_older_version
 t deb_db_unpublished  test_deb_old_database_unpublished

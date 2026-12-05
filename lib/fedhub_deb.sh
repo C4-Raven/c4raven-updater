@@ -295,6 +295,32 @@ fh_deb_prereqs() {
   fi
 }
 
+# The fingerprints of MongoDB's release signing keys (pgp.mongodb.com/server-X.asc;
+# each signs that version's apt Release files, checked 2026-12-05).
+fh_mongo_key_fpr() {
+  case "$1" in
+    6.0) echo 39BD841E4BE5FB195A65400E6A26B1AE64C3C388 ;;
+    7.0) echo E58830201F7DD82CD808AA84160D26BB1785BA38 ;;
+    8.0) echo 4B0752C1BCA238C0B4EE14DC41DE058A4E7DCA05 ;;
+  esac
+}
+# fh_mongo_key_check VERSION FILE -- 0 if FILE is that version's key (a
+# version with no pinned fingerprint passes, with a warning). FH_KEY_FPR: what
+# FILE holds.
+FH_KEY_FPR=""
+fh_mongo_key_check() {
+  local want h
+  want=$(fh_mongo_key_fpr "$1")
+  h=$(mktemp -d)
+  FH_KEY_FPR=$(gpg --homedir "$h" --batch --show-keys --with-colons "$2" 2>/dev/null | awk -F: '$1 == "fpr" {print $10; exit}' || true)
+  rm -rf "$h"
+  if [ -z "$want" ]; then
+    warn "no pinned fingerprint for MongoDB $1's signing key; trusting the one from pgp.mongodb.com ($FH_KEY_FPR)"
+    return 0
+  fi
+  [ "$FH_KEY_FPR" = "$want" ]
+}
+
 fh_deb_mongod() {
   local repo ver suite key list tmp f got
   if command -v "$FEDHUB_MONGOD_BIN" >/dev/null 2>&1; then
@@ -315,6 +341,7 @@ fh_deb_mongod() {
     if ! as_root test -s "$key"; then
       tmp=$(mktemp)
       retry curl -fsSL "https://pgp.mongodb.com/server-$ver.asc" -o "$tmp" || { rm -f "$tmp"; die "could not download MongoDB's signing key (network?)"; }
+      fh_mongo_key_check "$ver" "$tmp" || { rm -f "$tmp"; die "MongoDB's signing key from https://pgp.mongodb.com/server-$ver.asc is not the one expected (fingerprint ${FH_KEY_FPR:-unreadable}, not $(fh_mongo_key_fpr "$ver")); nothing was installed."; }
       as_root mkdir -p "$KEYRING_DIR"
       as_root gpg --dearmor --yes -o "$key" "$tmp" || { rm -f "$tmp"; die "gpg --dearmor of MongoDB's key failed"; }
       as_root chmod 644 "$key"

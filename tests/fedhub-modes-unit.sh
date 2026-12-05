@@ -271,9 +271,26 @@ EOF
   cat > "$S/curl" <<'EOF'
 #!/bin/bash
 echo "curl $*" >> "$L/calls"
-while [ "$#" -gt 0 ]; do [ "$1" = -o ] && { echo key > "$2"; }; shift; done
+all="$*"; while [ "$#" -gt 0 ]; do [ "$1" = -o ] && { echo "key $all" > "$2"; }; shift; done
 EOF
-  printf '#!/bin/bash\nwhile [ "$#" -gt 0 ]; do [ "$1" = -o ] && { echo gpg > "$2"; }; shift; done\n' > "$S/gpg"
+  cat > "$S/gpg" <<'EOF'
+#!/bin/bash
+# --show-keys: the fingerprint of the MongoDB key curl "downloaded" (its URL is in the file).
+case " $* " in
+  *" --show-keys "*)
+    f=${!#}
+    [ -e "$ST/bad-mongo-key" ] && { echo "fpr:::::::::0000000000000000000000000000000000000000:"; exit 0; }
+    case "$(cat "$f")" in
+      *server-6.0*) p=39BD841E4BE5FB195A65400E6A26B1AE64C3C388 ;;
+      *server-7.0*) p=E58830201F7DD82CD808AA84160D26BB1785BA38 ;;
+      *server-8.0*) p=4B0752C1BCA238C0B4EE14DC41DE058A4E7DCA05 ;;
+      *) p="" ;;
+    esac
+    [ -z "$p" ] || echo "fpr:::::::::$p:"
+    exit 0 ;;
+esac
+while [ "$#" -gt 0 ]; do [ "$1" = -o ] && { echo gpg > "$2"; }; shift; done
+EOF
   printf '#!/bin/bash\n[ "$1" = status ] && echo "Status: inactive"\nexit 0\n' > "$S/ufw"
   printf '#!/bin/bash\nexit 252\n' > "$S/firewall-cmd"
   # docker: state in $ST/docker; a container file holds true/false (running).
