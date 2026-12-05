@@ -130,6 +130,30 @@ sudo -u postgres psql -d "${DBNAME:-raven}" -XAt -F ' | ' -c "
   left join role r on r.id = ru.role_id
   group by u.id order by u.id;" 2>&1
 
+# Nobody with the administrator role: the server never makes a default one
+# once it has users (2.5.25), so say how to add one. Not in TAK Server mode,
+# where the administrators are TAK Server's.
+create_admin_cmd() {
+  if sudo test -d "$RAVEN_HOME/c4raven-server/.git"; then
+    echo "sudo -u raven -H bash -lc 'cd $RAVEN_HOME/c4raven-server && FLASK_APP=raven.app RAVEN_DATA_FOLDER=$DATA poetry run flask raven create-admin'"
+  else
+    echo "sudo -u raven -H bash -lc 'cd $DATA && FLASK_APP=raven.app RAVEN_DATA_FOLDER=$DATA $RAVEN_HOME/venv/bin/flask raven create-admin'"
+  fi
+}
+NADMIN=$(sudo -u postgres psql -d "${DBNAME:-raven}" -XAt -c "
+  select count(*) from \"user\" u
+  join roles_users ru on ru.user_id = u.id join role r on r.id = ru.role_id
+  where r.name = 'administrator';" 2>/dev/null)
+if [ "$NADMIN" = 0 ]; then
+  if sudo grep -qiE '^RAVEN_TAK_SERVER_MODE:[[:space:]]*(true|yes|1)' "$DATA/config.yml" 2>/dev/null; then
+    echo "No account here has the administrator role. In TAK Server mode the administrators are TAK Server's: add one with TAK Server's tools."
+  else
+    echo "No account has the administrator role, and a server in use never gets a default one."
+    echo "Add an administrator (it prints a one-time password, to be changed at the first sign-in):"
+    echo "  $(create_admin_cmd)"
+  fi
+fi
+
 # The first administrator is "Admin", or "administrator" on a server
 # installed before v2.5.24 (which keeps that name).
 if [ -z "$LOGIN_USER" ]; then

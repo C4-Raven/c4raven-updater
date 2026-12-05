@@ -447,6 +447,33 @@ and certificates, and recent errors. It tests the first administrator
 default password; use `LOGIN_USER=... LOGIN_PASS=... ./diagnose-login.sh`
 for another account.
 
+### No administrator
+
+From 2.5.25 the server makes the first administrator only on a new, empty
+database. A server that already has users never gets a default
+administrator back, even when nobody has the administrator role any more
+(that would be an account anyone could guess the password of). When
+`diagnose-login.sh` finds no administrator it prints the command that adds
+one, `flask raven create-admin`, run as the `raven` user. On an
+`install.sh` or online package install:
+
+```
+sudo -u raven -H bash -lc 'cd /crw/raven/c4raven-server && FLASK_APP=raven.app RAVEN_DATA_FOLDER=/crw/raven/data poetry run flask raven create-admin'
+```
+
+On an older install (or a `.deb`/`.rpm` one) use `/opt/raven` for
+`/crw/raven`. On an offline package install there is no checkout; use its
+venv instead:
+
+```
+sudo -u raven -H bash -lc 'cd /opt/raven/data && FLASK_APP=raven.app RAVEN_DATA_FOLDER=/opt/raven/data /opt/raven/venv/bin/flask raven create-admin'
+```
+
+It adds `Admin` (or the next free first-administrator name) with a random
+password, printed once, which must be changed at the first sign-in, and
+leaves every other account alone. In TAK Server mode the administrators
+are TAK Server's, and the command refuses.
+
 ## Rolling back
 
 Every `update.sh` run writes a backup directory before changing anything.

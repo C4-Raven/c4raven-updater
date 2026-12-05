@@ -76,7 +76,7 @@ click **Connect a server**.
 | Problem | Run |
 | --- | --- |
 | The install stopped partway (`Unit raven.service not found`, can't log in) | `./finish-install.sh` repairs only what is missing |
-| The web UI won't log in | `./diagnose-login.sh` says why, and changes nothing |
+| The web UI won't log in | `./diagnose-login.sh` says why, and changes nothing. No administrator left? It prints the `flask raven create-admin` command that adds one ([details](docs/details.md#login-problems)) |
 | An update went wrong | Restore from the backup in `~/backups/update-<time>/` ([how](docs/details.md#rolling-back)) |
 
 Still stuck? Ask in [Discord](https://discord.gg/CxwzMQChP3).
