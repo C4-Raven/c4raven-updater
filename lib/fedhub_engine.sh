@@ -14,7 +14,13 @@
 # hub's own database class connects to 4.4 and does what the hub does.
 # 4.4 no longer gets fixes, so it is only reachable from this machine (or the
 # hub's own container network) and always asks for a password.
-FEDHUB_MONGO44_IMAGE="${FEDHUB_MONGO44_IMAGE:-docker.io/library/mongo:4.4}"
+# Pulled by digest, so the registry cannot hand over anything else: the
+# multi-arch index of docker.io/library/mongo:4.4 (4.4.30, linux/amd64 and
+# linux/arm64/v8), looked up 2026-12-05 from registry-1.docker.io. The offline
+# bundle saves it as mongo:4.4 (FEDHUB_MONGO44_TAG, its file name there).
+FEDHUB_MONGO44_TAG=docker.io/library/mongo:4.4
+FEDHUB_MONGO44_DIGEST=sha256:4be76f674fc4b27859816811b8baa3c51830eb1dbf4ca81a51e26b79edd662ef
+FEDHUB_MONGO44_IMAGE="${FEDHUB_MONGO44_IMAGE:-docker.io/library/mongo@$FEDHUB_MONGO44_DIGEST}"
 FEDHUB_MONGO44_BASE="${FEDHUB_MONGO44_BASE:-/var/lib/fedhub-mongodb44}"  # db/ and credentials
 FEDHUB_MONGO44_PORT="${FEDHUB_MONGO44_PORT:-27117}"   # on 127.0.0.1, for the .deb hub; never clashes with a mongod on 27017
 FEDHUB_MONGO44_UNIT=fedhub-mongodb                     # container and systemd unit of the .deb hub
@@ -119,11 +125,11 @@ fh_mongo44_run() {
     else fh_ctr start "$name" >/dev/null && fixed "started $name"; FH_CHANGED=1; fi
     return 0
   fi
-  fh_ctr_image "$FEDHUB_MONGO44_IMAGE" || die "could not get the MongoDB 4.4 image $FEDHUB_MONGO44_IMAGE (output above)."
+  fh_ctr_image "$FEDHUB_MONGO44_IMAGE" "$FEDHUB_MONGO44_TAG" || die "could not get the MongoDB 4.4 image $FEDHUB_MONGO44_IMAGE (output above)."
   as_root mkdir -p "$FEDHUB_MONGO44_BASE/db"
   fh_ctr run -d --restart unless-stopped --label c4raven.mongo=4.4 \
     -v "$FEDHUB_MONGO44_BASE/db:/data/db:z" "${net[@]}" \
-    --name "$name" "$FEDHUB_MONGO44_IMAGE" mongod --auth --quiet "$@" >/dev/null \
+    --name "$name" "$FH_IMAGE_REF" mongod --auth --quiet "$@" >/dev/null \
     || die "starting $name failed (output above)."
   FH_CHANGED=1
   fixed "started MongoDB 4.4 ($name, data in $FEDHUB_MONGO44_BASE/db)"
@@ -333,15 +339,24 @@ fh_podman_dns() {
 # docker.io/library/mongo:4.4 is docker.io_library_mongo_4.4.tar there.
 fh_image_file() { printf '%s/%s.tar' "${RAVEN_FEDHUB_IMAGES:-}" "$(tr '/:' '__' <<< "$1")"; }
 
-# fh_ctr_image REF -- REF (fully qualified) is here: present, loaded, or pulled.
+# fh_ctr_image REF [SAVED] -- REF (fully qualified) is here: present, loaded,
+# or pulled. FH_IMAGE_REF: the name to run it by.
+# REF may be name@sha256:... (pulled by that digest). An offline bundle keeps
+# images under their tag, SAVED (default REF), and `docker save` keeps no
+# registry digest, so an image loaded from the bundle is run by that tag: the
+# bundle itself is the checked copy then.
+FH_IMAGE_REF=""
 fh_ctr_image() {
-  local f
+  local f saved=${2:-$1}
+  FH_IMAGE_REF=$1
   fh_docker_exists image "$1" && return 0
-  f=$(fh_image_file "$1")
+  f=$(fh_image_file "$saved")
   if [ -n "${RAVEN_FEDHUB_IMAGES:-}" ] && [ -f "$f" ]; then
-    fh_ctr load -i "$f" >/dev/null && fixed "loaded the image $1"
+    FH_IMAGE_REF=$saved
+    fh_docker_exists image "$saved" && return 0
+    fh_ctr load -i "$f" >/dev/null && fixed "loaded the image $saved"
   elif [ "${RAVEN_OFFLINE_INSTALL:-0}" = 1 ]; then
-    echo "the image $1 is not in the offline bundle (${f##*/})" >&2
+    echo "the image $saved is not in the offline bundle (${f##*/})" >&2
     return 1
   else
     retry fh_ctr pull "$1" >/dev/null && fixed "downloaded the image $1"

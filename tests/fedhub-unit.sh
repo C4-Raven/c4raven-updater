@@ -920,7 +920,7 @@ test_no_avx() {
   check "  ... saying why" grep -q 'no AVX' <<< "$OUT"
   check "  ... not MongoDB 8" bash -c '! grep -q mongodb-org "$1/apt" 2>/dev/null' _ "$L"
   check "  ... podman installed for it" grep -q 'install -y -q podman' "$L/apt"
-  check "  ... mongo:4.4 started" grep -q 'mongo:4.4 mongod --auth' "$L/docker"
+  check "  ... mongo:4.4 started" grep -q "library/mongo@sha256:4be76f674fc4b27859816811b8baa3c51830eb1dbf4ca81a51e26b79edd662ef mongod --auth" "$L/docker"
 }
 
 t skip                test_skip

@@ -608,7 +608,8 @@ no_avx_release() {  # no_avx_release ENGINE
   docker_install "$V2"; expect_rc 0 "no AVX, $1: installs"
   b=$(fhd "$V2")/configs/federation-hub-broker.yml
   check "  ... says MongoDB 4.4, plainly" has "no longer gets security fixes"
-  check "  ... mongo:4.4 with a password, on the hub's network only" bash -c 'grep -- "c4raven.mongo=4.4" "$1" | grep -- "--network-alias hub-db" | grep -v -- " -p " | grep -q "mongo:4.4 mongod --auth"' _ "$L/$1"
+  check "  ... mongo:4.4 with a password, on the hub's network only" bash -c 'grep -- "c4raven.mongo=4.4" "$1" | grep -- "--network-alias hub-db" | grep -v -- " -p " | grep -q "library/mongo@sha256:4be76f674fc4b27859816811b8baa3c51830eb1dbf4ca81a51e26b79edd662ef mongod --auth"' _ "$L/$1"
+  check "  ... pulled by its pinned digest" grep -q "^$1 pull docker.io/library/mongo@sha256:4be76f674fc4b27859816811b8baa3c51830eb1dbf4ca81a51e26b79edd662ef\$" "$L/$1"
   check "  ... the release's MongoDB image is not built" bash -c '! grep -q "build .*fedhub-db" "$1"' _ "$L/$1"
   check "  ... its own folder; the release's is not created" bash -c 'grep -q -- "-v $FEDHUB_MONGO44_BASE/db:/data/db:z" "$1" && [ ! -e "$FEDHUB_DOCKER_DB_DIR" ]' _ "$L/$1"
   check "  ... the hub's user logs in" test "$(yget "$b" dbPassword)" = "$(cat "$ST/mongo44-user")"
@@ -620,6 +621,17 @@ no_avx_release() {  # no_avx_release ENGINE
   check "  ... nothing changed" lacks "fixed:"
 }
 test_docker_no_avx() { no_avx_release docker; }
+test_docker_no_avx_offline() {
+  export RAVEN_OFFLINE_INSTALL=1 RAVEN_FEDHUB_IMAGES=$T/images; mkdir -p "$T/images"
+  touch "$T/images/docker.io_library_eclipse-temurin_17-jammy.tar"
+  set_cpu no-avx
+  docker_install "$V2"; expect_rc 1 "no AVX, offline, mongo:4.4 not in the bundle: stops"
+  check "  ... names the bundle's file" has "docker.io_library_mongo_4.4.tar"
+  touch "$T/images/docker.io_library_mongo_4.4.tar"
+  docker_install "$V2"; expect_rc 0 "no AVX, offline, mongo:4.4 in the bundle: installs"
+  check "  ... loaded from the bundle, nothing pulled" bash -c 'grep -q "^docker load -i .*docker.io_library_mongo_4.4.tar" "$1" && ! grep -q "^docker pull" "$1"' _ "$L/docker"
+  check "  ... run by the tag it was saved under" grep -q "c4raven.mongo=4.4 .*docker.io/library/mongo:4.4 mongod --auth" "$L/docker"
+}
 test_podman_no_avx() { set_os rocky 9 "rhel centos fedora"; use_podman; no_avx_release podman; }
 
 test_docker_lost_avx() {
@@ -638,7 +650,7 @@ test_docker_lost_avx() {
   RAVEN_FEDHUB_NEW_DATABASE=1 run_fh; expect_rc 0 "RAVEN_FEDHUB_NEW_DATABASE=1: installs"
   check "  ... says the old database stays as it is" has "holds a database from a newer MongoDB"
   check "  ... old container kept under another name" bash -c 'ls "$1"/old-fedhub-db-* >/dev/null' _ "$ST/docker/containers"
-  check "  ... 4.4 never gets the old folder" bash -c '! grep "mongo:4.4" "$1" | grep -q "$FEDHUB_DOCKER_DB_DIR"' _ "$L/docker"
+  check "  ... 4.4 never gets the old folder" bash -c '! grep "c4raven.mongo=4.4" "$1" | grep -q "$FEDHUB_DOCKER_DB_DIR"' _ "$L/docker"
   check "  ... and takes its place" test "$(cat "$ST/docker/containers/fedhub-db-$V2")" = true
   mv "$FEDHUB_MONGO44_BASE" "$T/moved"; set_cpu avx
   run_fh; expect_rc 0 "AVX again and the 4.4 folder moved away: re-run"
@@ -811,7 +823,7 @@ test_deb_no_avx() {
   deb_install; expect_rc 0 "no AVX, .deb hub: installs"
   local u=$SYSTEMD_DIR/federation-hub.service b=$FEDHUB_ROOT/configs/federation-hub-broker.yml n
   check "  ... no mongodb-org" bash -c '! grep -q mongodb-org "$1"' _ "$L/apt"
-  check "  ... MongoDB 4.4 on 127.0.0.1 only, with a password" grep -q -- "--network host --name fedhub-mongodb .*mongo:4.4 mongod --auth --quiet --bind_ip 127.0.0.1 --port 27117" "$L/podman"
+  check "  ... MongoDB 4.4 on 127.0.0.1 only, with a password" grep -q -- "--network host --name fedhub-mongodb .*library/mongo@sha256:4be76f674fc4b27859816811b8baa3c51830eb1dbf4ca81a51e26b79edd662ef mongod --auth --quiet --bind_ip 127.0.0.1 --port 27117" "$L/podman"
   check "  ... the hub is pointed at it" test "$(yget "$b" dbHost):$(yget "$b" dbPort)" = 127.0.0.1:27117
   check "  ... and its user logs in" test "$(yget "$b" dbPassword)" = "$(cat "$ST/mongo44-user")"
   check "  ... starts at boot" bash -c 'grep -q "ExecStart=.*podman start fedhub-mongodb" "$1/fedhub-mongodb.service" && [ -e "$2/enabled/fedhub-mongodb" ]' _ "$SYSTEMD_DIR" "$ST"
@@ -872,6 +884,7 @@ t docker_certs_offline   test_docker_certs_when_hub_exits
 t docker_check_running   test_docker_check_needs_running
 t docker_snap            test_docker_snap
 t docker_no_avx          test_docker_no_avx
+t docker_no_avx_offline  test_docker_no_avx_offline
 t docker_lost_avx        test_docker_lost_avx
 t podman_e2e             test_podman_e2e
 t podman_emulation       test_podman_docker_emulation
