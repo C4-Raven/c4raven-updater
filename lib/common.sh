@@ -670,17 +670,39 @@ python_floor_ok() {
 # to its commit once (git ls-remote) and every file comes from that commit.
 # Only when SETUP_REPO_RAW was left to default; a release with no tag in the
 # setup repo, or no answer from GitHub, keeps master, with a warning.
+# A release older than SETUP_REPO_PIN_FLOOR keeps master too: its tag would
+# bring back files from before the downloads were pinned and checked (the
+# release comes from the app-owned checkout, so it is not trusted to choose
+# older root-run files). An offline install (RAVEN_OFFLINE_INSTALL=1, or the
+# offline layout, setup_repo_pin_venv) does not ask GitHub; elsewhere the
+# question gives up after SETUP_REPO_PIN_TIMEOUT seconds, or sooner when the
+# connection stalls.
+SETUP_REPO_PIN_FLOOR="${SETUP_REPO_PIN_FLOOR:-2.5.25}"
+SETUP_REPO_PIN_TIMEOUT="${SETUP_REPO_PIN_TIMEOUT:-15}"
+
+# version_lt A B -- 0 if version A (X.Y.Z) is older than B.
+version_lt() {
+  [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$1" ]
+}
 setup_repo_pin() {
   [ "$SETUP_REPO_RAW_AUTO" = 1 ] || return 0
   local tag refs sha
+  if [ "${RAVEN_OFFLINE_INSTALL:-0}" = 1 ]; then
+    return 0
+  fi
   if [[ "${1:-}" =~ ^v?([0-9]+\.[0-9]+\.[0-9]+) ]]; then
     tag="v${BASH_REMATCH[1]}"
   else
     warn "could not tell which Raven release this is ('${1:-}'); the installer's files come from c4raven-server-setup's master branch"
     return 0
   fi
-  refs=$(env GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false timeout 60 \
-    git ls-remote "$SETUP_REPO_GIT" "refs/tags/$tag" "refs/tags/$tag^{}" </dev/null 2>/dev/null) || refs=""
+  if version_lt "${tag#v}" "$SETUP_REPO_PIN_FLOOR"; then
+    warn "this server reports Raven $tag, older than v$SETUP_REPO_PIN_FLOOR, the first release the installer's files are pinned for; they come from c4raven-server-setup's master branch"
+    return 0
+  fi
+  refs=$(env GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false timeout "$SETUP_REPO_PIN_TIMEOUT" \
+    git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=10 \
+    ls-remote "$SETUP_REPO_GIT" "refs/tags/$tag" "refs/tags/$tag^{}" </dev/null 2>/dev/null) || refs=""
   # An annotated tag's commit is the ^{} line; a lightweight tag has only one.
   sha=$(awk -v t="refs/tags/$tag^{}" '$2 == t {print $1}' <<< "$refs")
   [ -n "$sha" ] || sha=$(awk -v t="refs/tags/$tag" '$2 == t {print $1}' <<< "$refs")
@@ -700,10 +722,13 @@ setup_repo_pin_checkout() {
   setup_repo_pin "$(as_user "$2" git -C "$1" describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)"
 }
 
-# setup_repo_pin_venv PYTHON OWNER -- the same for an offline install, from
-# the installed raven package's version.
+# setup_repo_pin_venv PYTHON OWNER -- for the offline layout (a venv from the
+# offline package, no checkout): such a server usually has no internet, so
+# GitHub is not asked; with SETUP_REPO_PIN_OFFLINE=1 it is, for the installed
+# raven package's version.
 setup_repo_pin_venv() {
   [ "$SETUP_REPO_RAW_AUTO" = 1 ] || return 0
+  [ "${SETUP_REPO_PIN_OFFLINE:-0}" = 1 ] || return 0
   setup_repo_pin "$(as_user "$2" "$1" -c 'from importlib.metadata import version; print(version("raven"))' 2>/dev/null || true)"
 }
 

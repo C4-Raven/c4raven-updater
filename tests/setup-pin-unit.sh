@@ -58,7 +58,7 @@ git -C "$T/server26" tag v2.6.0
 # run CODE, print SETUP_REPO_RAW last.
 run() {
   local code=${*: -1}
-  env "${@:1:$#-1}" SETUP_REPO_RAW=preset bash -c '. "$1/lib/common.sh"; SETUP_REPO_RAW_AUTO=1; SETUP_REPO_RAW=$2/master; '"$code"'; echo "RAW=$SETUP_REPO_RAW"' _ "$REPO" "$BASE" 2>&1
+  env SETUP_REPO_PIN_FLOOR=2.5.0 "${@:1:$#-1}" SETUP_REPO_RAW=preset bash -c '. "$1/lib/common.sh"; SETUP_REPO_RAW_AUTO=1; SETUP_REPO_RAW=$2/master; '"$code"'; echo "RAW=$SETUP_REPO_RAW"' _ "$REPO" "$BASE" 2>&1
 }
 raw() { sed -n 's/^RAW=//p' <<< "$1"; }
 
@@ -91,8 +91,24 @@ check "a checkout at a release the setup repo has not tagged: master" test "$(ra
 out=$(run "setup_repo_pin_checkout '$T/not-a-repo' $ME")
 check "no checkout: master, with a warning" bash -c '[ "$(sed -n "s/^RAW=//p" <<< "$1")" = "$2/master" ] && grep -q "could not tell" <<< "$1"' _ "$out" "$BASE"
 printf '#!/bin/sh\necho 2.5.24\n' > "$T/fakepy"; chmod +x "$T/fakepy"
-out=$(run "setup_repo_pin_venv '$T/fakepy' $ME")
-check "an offline venv at 2.5.24: the v2.5.24 commit" test "$(raw "$out")" = "$BASE/$C24"
+out=$(run SETUP_REPO_PIN_OFFLINE=1 "setup_repo_pin_venv '$T/fakepy' $ME")
+check "an offline venv at 2.5.24 (SETUP_REPO_PIN_OFFLINE=1): the v2.5.24 commit" test "$(raw "$out")" = "$BASE/$C24"
+out=$(run SETUP_REPO_GIT="$T/nowhere.git" "setup_repo_pin_venv '$T/fakepy' $ME")
+check "the offline layout: GitHub is not asked (no warning), master" \
+  bash -c '[ "$(sed -n "s/^RAW=//p" <<< "$1")" = "$2/master" ] && ! grep -q "did not answer" <<< "$1"' _ "$out" "$BASE"
+
+echo "== the floor (v2.5.25) and offline installs"
+out=$(run SETUP_REPO_PIN_FLOOR=2.5.25 'setup_repo_pin v2.5.24')
+check "a release older than the floor: master, not its old tag" test "$(raw "$out")" = "$BASE/master"
+check "  ... with a warning" grep -q "older than v2.5.25" <<< "$out"
+out=$(run SETUP_REPO_PIN_FLOOR=2.5.25 'setup_repo_pin v2.5.25')
+check "the floor itself: its tag" test "$(raw "$out")" = "$BASE/$C25"
+check "the default floor is 2.5.25" bash -c '. "$1/lib/common.sh" 2>/dev/null; [ "$SETUP_REPO_PIN_FLOOR" = 2.5.25 ]' _ "$REPO"
+out=$(run RAVEN_OFFLINE_INSTALL=1 SETUP_REPO_GIT="$T/nowhere.git" 'setup_repo_pin v2.5.25')
+check "RAVEN_OFFLINE_INSTALL=1: GitHub is not asked, master" \
+  bash -c '[ "$(sed -n "s/^RAW=//p" <<< "$1")" = "$2/master" ] && ! grep -q "did not answer" <<< "$1"' _ "$out" "$BASE"
+check "ls-remote gives up quickly (15 s, and on a stalled connection)" \
+  bash -c 'grep -q "SETUP_REPO_PIN_TIMEOUT:-15" "$1" && grep -q "http.lowSpeedTime=10" "$1"' _ "$REPO/lib/common.sh"
 
 echo "== the scripts use it"
 check "update.sh pins before the nginx fixes (raven/legacy)" \
