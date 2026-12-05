@@ -171,7 +171,7 @@ if [[ "$LAYOUT" == offline ]]; then
     [[ -n "${out:-}" ]] && fixed "config.yml: added $(echo "$out" | tr '\n' ' ')"
     out=$(config_drop_retired "$PYTHON" "$RAVEN_DATA_DIR/config.yml" "$APP_OWNER") || warn "could not remove retired settings from config.yml"
     [[ -n "${out:-}" ]] && fixed "config.yml: removed the retired default of $out"
-    [[ "$SKIP_NGINX" == 1 ]] || nginx_harden || true
+    [[ "$SKIP_NGINX" == 1 ]] || { setup_repo_pin_venv "$PYTHON" "$APP_OWNER"; nginx_harden || true; }
     export RAVEN_USER="$APP_OWNER" RAVEN_HOME RAVEN_DATA_DIR RAVEN_VENV
     fedhub_section offline
     echo
@@ -417,6 +417,7 @@ fi
 # ---- nginx -----------------------------------------------------------------------
 if [[ "$SKIP_NGINX" != 1 ]]; then
     log "Applying nginx template fixes"
+    setup_repo_pin_checkout "$SERVER_SRC_DIR" "$APP_OWNER"
     nginx_harden || true
 fi
 

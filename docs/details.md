@@ -185,7 +185,7 @@ shown as legacy / `raven`:
 | `SKIP_UI` / `SKIP_BACKEND` / `SKIP_NGINX` | `0`     | `1` leaves that part alone                         |
 | `FORCE_UI_BUILD`  | `0`                             | `1` rebuilds the UI even if its commit is deployed |
 | `SKIP_DB_BACKUP`  | `0`                             | `1` migrates without a `pg_dump` (only if you have your own backup) |
-| `SETUP_REPO_RAW`  | c4raven-server-setup `master` on GitHub | Where the X-Ssl-Cert patcher and (for finish-install.sh) the templates come from; `file:///path` for a local checkout |
+| `SETUP_REPO_RAW`  | c4raven-server-setup on GitHub, at the commit its tag for the server's release (`git describe` of the checkout) names; `master` when there is no such tag | Where the X-Ssl-Cert patcher and (for finish-install.sh) the templates come from; `file:///path` for a local checkout |
 
 Example:
 
@@ -426,8 +426,9 @@ missing or broken:
 
 It never drops the database, never regenerates an existing CA or
 `config.yml`, and never replaces an existing nginx site. Templates come
-from `SETUP_REPO_RAW` (default: c4raven-server-setup's `master` on GitHub;
-`file:///path/to/c4raven-server-setup` uses a local checkout).
+from `SETUP_REPO_RAW` (default: c4raven-server-setup on GitHub, at the
+commit tagged for the server's release, or `master` if that release has no
+tag there; `file:///path/to/c4raven-server-setup` uses a local checkout).
 
 On a legacy box (`~/.raven_venv` and nothing under `$RAVEN_HOME`) it
 refuses to run: that layout shares `raven.service` and

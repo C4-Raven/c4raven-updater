@@ -78,8 +78,12 @@ fetch() {  # fetch RELPATH DEST  (from the setup repo, with retries)
 install_poetry() {
   local py=$1 reqs rc=0
   reqs="$(mktemp)"
+  # Releases before 2.5.25 have no such file: then master's (it is still
+  # checked: pip refuses anything its hashes do not match).
   if ! cat /usr/share/c4raven-server/lib/poetry-requirements.txt > "$reqs" 2>/dev/null \
-     && ! retry curl -fsSL "$SETUP_REPO_RAW/lib/poetry-requirements.txt" -o "$reqs"; then
+     && ! retry curl -fsSL "$SETUP_REPO_RAW/lib/poetry-requirements.txt" -o "$reqs" \
+     && ! { [[ "$SETUP_REPO_RAW" == "$SETUP_REPO_RAW_BASE"/* ]] \
+            && retry curl -fsSL "$SETUP_REPO_RAW_BASE/master/lib/poetry-requirements.txt" -o "$reqs"; }; then
     rm -f "$reqs"; warn "could not fetch lib/poetry-requirements.txt from $SETUP_REPO_RAW"; return 1
   fi
   if ! grep -q -- '--hash=sha256:' "$reqs"; then
@@ -146,6 +150,13 @@ else
 fi
 PY="$VENV/bin/python"
 CFG="$DATA_DIR/config.yml"
+# The installer's files come from the setup repo's commit for this release
+# (lib/common.sh setup_repo_pin); a checkout cloned below is pinned then.
+if [[ "$BACKEND" == offline ]]; then
+  setup_repo_pin_venv "$PY" "$APP_USER"
+elif as_root test -d "$APP_HOME/c4raven-server/.git"; then
+  setup_repo_pin_checkout "$APP_HOME/c4raven-server" "$APP_USER"
+fi
 
 # ---- 0. prerequisites ---------------------------------------------------------
 log "Checking prerequisites"
@@ -174,6 +185,7 @@ if [[ "$BACKEND" == source ]]; then
     as_root rm -rf "$APP_HOME/c4raven-server"   # a clone that died halfway
     retry as_app git clone "$SERVER_REPO" "$APP_HOME/c4raven-server" || die "Could not clone $SERVER_REPO (network?)."
     fixed "cloned c4raven-server"
+    setup_repo_pin_checkout "$APP_HOME/c4raven-server" "$APP_USER"
   fi
   if ! as_app test -x "$APP_HOME/.local/bin/poetry"; then
     PYBIN=python3

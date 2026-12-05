@@ -641,7 +641,59 @@ if [ -z "${SETUP_REPO_RAW:-}" ] && [ -f /opt/c4raven-server-setup/install.sh ]; 
     unset _setup_owner _setup_pull
   fi
 fi
-SETUP_REPO_RAW="${SETUP_REPO_RAW:-https://raw.githubusercontent.com/C4-Raven/c4raven-server-setup/master}"
+# Not set and no local checkout: GitHub. Until setup_repo_pin knows which
+# release this server runs, that is the master branch.
+SETUP_REPO_RAW_BASE="https://raw.githubusercontent.com/C4-Raven/c4raven-server-setup"
+SETUP_REPO_GIT="${SETUP_REPO_GIT:-https://github.com/C4-Raven/c4raven-server-setup.git}"
+SETUP_REPO_RAW_AUTO=0
+[ -n "${SETUP_REPO_RAW:-}" ] || SETUP_REPO_RAW_AUTO=1
+SETUP_REPO_RAW="${SETUP_REPO_RAW:-$SETUP_REPO_RAW_BASE/master}"
+
+# setup_repo_pin RELEASE -- fetch the installer's files (lib/distro.sh,
+# mediamtx.yml, seed_admin.py, nginx templates, the X-Ssl-Cert patcher,
+# Poetry's hashed requirements) from the c4raven-server-setup commit tagged
+# for this server's release (v2.5.25 or 2.5.25; anything after X.Y.Z is
+# ignored), not from master: master may already be ahead of the code on
+# this server, and it can change between two downloads. The tag is resolved
+# to its commit once (git ls-remote) and every file comes from that commit.
+# Only when SETUP_REPO_RAW was left to default; a release with no tag in the
+# setup repo, or no answer from GitHub, keeps master, with a warning.
+setup_repo_pin() {
+  [ "$SETUP_REPO_RAW_AUTO" = 1 ] || return 0
+  local tag refs sha
+  if [[ "${1:-}" =~ ^v?([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+    tag="v${BASH_REMATCH[1]}"
+  else
+    warn "could not tell which Raven release this is ('${1:-}'); the installer's files come from c4raven-server-setup's master branch"
+    return 0
+  fi
+  refs=$(env GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false timeout 60 \
+    git ls-remote "$SETUP_REPO_GIT" "refs/tags/$tag" "refs/tags/$tag^{}" </dev/null 2>/dev/null) || refs=""
+  # An annotated tag's commit is the ^{} line; a lightweight tag has only one.
+  sha=$(awk -v t="refs/tags/$tag^{}" '$2 == t {print $1}' <<< "$refs")
+  [ -n "$sha" ] || sha=$(awk -v t="refs/tags/$tag" '$2 == t {print $1}' <<< "$refs")
+  if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+    warn "c4raven-server-setup has no $tag tag (or GitHub did not answer); the installer's files come from its master branch"
+    return 0
+  fi
+  SETUP_REPO_RAW="$SETUP_REPO_RAW_BASE/$sha"
+  SETUP_REPO_RAW_AUTO=0
+  ok "installer files: c4raven-server-setup $tag (${sha:0:7})"
+}
+
+# setup_repo_pin_checkout DIR OWNER -- setup_repo_pin for the release tag a
+# c4raven-server checkout is at (or past: its latest v* tag).
+setup_repo_pin_checkout() {
+  [ "$SETUP_REPO_RAW_AUTO" = 1 ] || return 0
+  setup_repo_pin "$(as_user "$2" git -C "$1" describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)"
+}
+
+# setup_repo_pin_venv PYTHON OWNER -- the same for an offline install, from
+# the installed raven package's version.
+setup_repo_pin_venv() {
+  [ "$SETUP_REPO_RAW_AUTO" = 1 ] || return 0
+  setup_repo_pin "$(as_user "$2" "$1" -c 'from importlib.metadata import version; print(version("raven"))' 2>/dev/null || true)"
+}
 
 # nginx_whep_patch FILE -- widen the WHEP follow-up location (setup 4f27bd8)
 # so stream paths with slashes (some Android video apps publish to paths

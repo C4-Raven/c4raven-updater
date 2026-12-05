@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Single-quoted bash -c snippets take their arguments positionally on purpose.
+# shellcheck disable=SC2016
+# Tests for lib/common.sh's setup_repo_pin*: the installer's files are fetched
+# from the c4raven-server-setup commit tagged for the server's release, not
+# from master.
+#
+#   bash tests/setup-pin-unit.sh
+#
+# No root, no network: the "setup repo" is a local bare repo (SETUP_REPO_GIT),
+# the server checkout a local repo, and `sudo` a stub on PATH.
+set -uo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+T=$(mktemp -d "${TMPDIR:-/tmp}/setup-pin.XXXXXX")
+trap 'rm -rf "$T"' EXIT
+mkdir -p "$T/shims"
+printf '#!/bin/sh\n# test stub: never escalates\n"$@"\n' > "$T/shims/sudo"
+chmod +x "$T/shims/sudo"
+export PATH="$T/shims:$PATH" NO_COLOR=1 HOME=$T GIT_CONFIG_NOSYSTEM=1
+[ "$(command -v sudo)" = "$T/shims/sudo" ] || { echo "sudo is not the stub; refusing to run"; exit 1; }
+git config --global user.email test@example.invalid
+git config --global user.name test
+git config --global init.defaultBranch main
+
+PASS=0; FAIL=0
+ok_()   { PASS=$((PASS + 1)); printf '  ok   %s\n' "$1"; }
+fail_() { FAIL=$((FAIL + 1)); printf '  FAIL %s\n' "$1"; }
+check() { local d=$1; shift; if "$@"; then ok_ "$d"; else fail_ "$d"; fi; }
+
+BASE=https://raw.githubusercontent.com/C4-Raven/c4raven-server-setup
+ME=$(id -un)
+
+# The setup repo: v2.5.24 lightweight, v2.5.25 annotated (its object is not
+# the commit; the ^{} line is).
+git init -q "$T/setup-work"
+git -C "$T/setup-work" commit -q --allow-empty -m one
+git -C "$T/setup-work" tag v2.5.24
+C24=$(git -C "$T/setup-work" rev-parse HEAD)
+git -C "$T/setup-work" commit -q --allow-empty -m two
+git -C "$T/setup-work" tag -a -m release v2.5.25
+C25=$(git -C "$T/setup-work" rev-parse HEAD)
+git -C "$T/setup-work" commit -q --allow-empty -m three
+git clone -q --bare "$T/setup-work" "$T/setup.git"
+export SETUP_REPO_GIT="$T/setup.git"
+
+# A server checkout one commit past v2.5.25, and one at an untagged v2.6.0.
+git init -q "$T/server"
+git -C "$T/server" commit -q --allow-empty -m a
+git -C "$T/server" tag v2.5.25
+git -C "$T/server" commit -q --allow-empty -m b
+git init -q "$T/server26"
+git -C "$T/server26" commit -q --allow-empty -m a
+git -C "$T/server26" tag v2.6.0
+
+# run [VAR=VAL ...] CODE: source lib/common.sh in a fresh shell with
+# SETUP_REPO_RAW left to default (forced: a real /opt checkout must not count),
+# run CODE, print SETUP_REPO_RAW last.
+run() {
+  local code=${*: -1}
+  env "${@:1:$#-1}" SETUP_REPO_RAW=preset bash -c '. "$1/lib/common.sh"; SETUP_REPO_RAW_AUTO=1; SETUP_REPO_RAW=$2/master; '"$code"'; echo "RAW=$SETUP_REPO_RAW"' _ "$REPO" "$BASE" 2>&1
+}
+raw() { sed -n 's/^RAW=//p' <<< "$1"; }
+
+echo "== setup_repo_pin"
+out=$(run 'setup_repo_pin v2.5.25')
+check "an annotated tag: the commit it names (not the tag object)" test "$(raw "$out")" = "$BASE/$C25"
+check "  ... and says which release" grep -q "c4raven-server-setup v2.5.25 (${C25:0:7})" <<< "$out"
+out=$(run 'setup_repo_pin v2.5.24')
+check "a lightweight tag: its commit" test "$(raw "$out")" = "$BASE/$C24"
+out=$(run 'setup_repo_pin 2.5.25.post3.dev0+gabc')
+check "a package version (2.5.25.post3...): v2.5.25" test "$(raw "$out")" = "$BASE/$C25"
+out=$(run 'setup_repo_pin v2.6.0')
+check "no such tag in the setup repo: master" test "$(raw "$out")" = "$BASE/master"
+check "  ... with a warning" grep -q "has no v2.6.0 tag" <<< "$out"
+out=$(run 'setup_repo_pin ""')
+check "no release at all: master, with a warning" bash -c '[ "$(sed -n "s/^RAW=//p" <<< "$1")" = "$2/master" ] && grep -q "could not tell which Raven release" <<< "$1"' _ "$out" "$BASE"
+out=$(run SETUP_REPO_GIT="$T/nowhere.git" 'setup_repo_pin v2.5.25')
+check "setup repo unreachable: master, with a warning" bash -c '[ "$(sed -n "s/^RAW=//p" <<< "$1")" = "$2/master" ] && grep -q "did not answer" <<< "$1"' _ "$out" "$BASE"
+out=$(run 'setup_repo_pin v2.5.24; setup_repo_pin v2.5.25')
+check "pinned once: a second call changes nothing" test "$(raw "$out")" = "$BASE/$C24"
+
+out=$(SETUP_REPO_RAW=file:///somewhere bash -c '. "$1/lib/common.sh"; setup_repo_pin v2.5.25; echo "RAW=$SETUP_REPO_RAW"' _ "$REPO" 2>&1)
+check "SETUP_REPO_RAW set by the admin: left exactly as it is" test "$(raw "$out")" = "file:///somewhere"
+
+echo "== from the install"
+out=$(run "setup_repo_pin_checkout '$T/server' $ME")
+check "a checkout past v2.5.25: the v2.5.25 commit" test "$(raw "$out")" = "$BASE/$C25"
+out=$(run "setup_repo_pin_checkout '$T/server26' $ME")
+check "a checkout at a release the setup repo has not tagged: master" test "$(raw "$out")" = "$BASE/master"
+out=$(run "setup_repo_pin_checkout '$T/not-a-repo' $ME")
+check "no checkout: master, with a warning" bash -c '[ "$(sed -n "s/^RAW=//p" <<< "$1")" = "$2/master" ] && grep -q "could not tell" <<< "$1"' _ "$out" "$BASE"
+printf '#!/bin/sh\necho 2.5.24\n' > "$T/fakepy"; chmod +x "$T/fakepy"
+out=$(run "setup_repo_pin_venv '$T/fakepy' $ME")
+check "an offline venv at 2.5.24: the v2.5.24 commit" test "$(raw "$out")" = "$BASE/$C24"
+
+echo "== the scripts use it"
+check "update.sh pins before the nginx fixes (raven/legacy)" \
+  bash -c 'grep -B1 "^    nginx_harden || true" "$1" | grep -q "setup_repo_pin_checkout"' _ "$REPO/update.sh"
+check "update.sh pins before the nginx fixes (offline)" grep -q 'setup_repo_pin_venv "$PYTHON" "$APP_OWNER"; nginx_harden' "$REPO/update.sh"
+check "finish-install.sh pins an existing checkout and a fresh clone" \
+  bash -c '[ "$(grep -c "setup_repo_pin_checkout \"\$APP_HOME/c4raven-server\"" "$1")" -ge 2 ]' _ "$REPO/finish-install.sh"
+check "finish-install.sh pins an offline install" grep -q 'setup_repo_pin_venv "$PY"' "$REPO/finish-install.sh"
+
+echo
+echo "setup-pin-unit: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]
