@@ -283,14 +283,40 @@ fh_deb_mongo_version_guard() {
   die "MongoDB is not installed, but $dir holds a database made by MongoDB $have, and MongoDB publishes no $have packages for this system (it would get $new, which can't open it), so nothing was changed. Install MongoDB $have yourself and re-run, or move to MongoDB $new on a machine that still has $have (one major version at a time). To start with an empty database instead (Federation Hub only keeps the last few days of mission updates there), move that folder aside (sudo mv $dir $dir.old), create an empty one owned by mongodb, and re-run."
 }
 
+# fh_deb_mongod_up -- 0 if mongod is running and answers a ping. Right after
+# it was started (FH_MONGOD_STARTED=1) it is given FEDHUB_MONGO_SETTLE_SECS
+# first: mongod.service is Type=simple, so `systemctl enable --now` succeeds
+# even when mongod then refuses the database and exits.
+FH_MONGOD_STARTED=0
+FEDHUB_MONGO_SETTLE_SECS="${FEDHUB_MONGO_SETTLE_SECS:-5}"
+fh_deb_mongod_up() {
+  local port
+  [ "$FH_MONGOD_STARTED" = 1 ] && sleep "$FEDHUB_MONGO_SETTLE_SECS"
+  if [ "$HAS_SYSTEMD" = 1 ]; then unit_active mongod || return 1; fi
+  port=$(as_root sed -nE 's/^[[:space:]]+port:[[:space:]]*([0-9]+).*/\1/p' "$MONGOD_CONF" 2>/dev/null | head -n 1 || true)
+  port=${port:-27017}
+  if command -v "$FEDHUB_MONGOSH_BIN" >/dev/null 2>&1; then
+    timeout 30 "$FEDHUB_MONGOSH_BIN" --quiet --norc "mongodb://127.0.0.1:$port/admin?serverSelectionTimeoutMS=5000" \
+      --eval 'quit(db.adminCommand({ping: 1}).ok === 1 ? 0 : 1)' </dev/null >/dev/null 2>&1
+  else
+    timeout 5 bash -c 'exec 3<>"/dev/tcp/127.0.0.1/$1"' _ "$port" 2>/dev/null
+  fi
+}
+
 # fh_deb_db_note -- note the running mongod's version in its database folder
-# (fh_db_dir_version reads it when nothing else tells).
+# (fh_db_dir_version reads it when nothing else tells), once mongod has
+# opened it: a mongod that refused the folder must not leave its version
+# there, or the next run would take it for the database's.
 fh_deb_db_note() {
   local dir v t
   dir=$(fh_old_db_dir)
   as_root test -e "$dir/WiredTiger" || return 0
   v=$("$FEDHUB_MONGOD_BIN" --version 2>/dev/null | sed -nE 's/^db version v([0-9]+\.[0-9]+).*/\1/p' | head -n 1 || true)
   [ -n "$v" ] || return 0
+  if ! fh_deb_mongod_up; then
+    warn "mongod (MongoDB $v) is not running or does not answer on its port, so $dir is not marked as MongoDB $v's. If it refused the database, sudo journalctl -u mongod -n 50 says why (often a database from another MongoDB version)."
+    return 0
+  fi
   [ "$(as_root cat "$dir/$FH_DB_NOTE" 2>/dev/null || true)" = "$v" ] && return 0
   t=$(mktemp)
   printf '%s\n' "$v" > "$t"
@@ -342,6 +368,43 @@ fh_mongo_key_check() {
   [ -n "$want" ] && [ "$FH_KEY_FPR" = "$want" ]
 }
 
+# fh_apt_source_is_mongo FILE -- 0 if the apt source FILE (.list or deb822
+# .sources) has an entry apt uses that is a MongoDB repository: one pointing
+# at repo.mongodb.org, or any entry in a file named mongodb-org-*. Commented
+# lines and deb822 stanzas with "Enabled: no" do not count.
+fh_apt_source_is_mongo() {
+  as_root cat "$1" 2>/dev/null | python3 -I -c '
+import re, sys
+name = sys.argv[1].rsplit("/", 1)[-1]
+by_name = name.startswith("mongodb-org-")
+text = sys.stdin.read()
+def mongo(s):
+    return by_name or "repo.mongodb.org" in s
+if name.endswith(".list"):
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if re.match(r"deb(-src)?\s", line) and mongo(line):
+            sys.exit(0)
+    sys.exit(1)
+for stanza in re.split(r"\n[ \t]*\n", text):
+    fields, key = {}, None
+    for line in stanza.splitlines():
+        if line.lstrip().startswith("#") or not line.strip():
+            continue
+        if line[0] in " \t" and key:
+            fields[key] += " " + line.strip()
+            continue
+        k, sep, v = line.partition(":")
+        if sep:
+            key = k.strip().lower(); fields[key] = v.strip()
+    if not fields.get("uris") or fields.get("enabled", "yes").lower() in ("no", "false", "0"):
+        continue
+    if mongo(fields["uris"]):
+        sys.exit(0)
+sys.exit(1)
+' "$1"
+}
+
 fh_deb_mongod() {
   local repo ver suite key list tmp f got
   if command -v "$FEDHUB_MONGOD_BIN" >/dev/null 2>&1; then
@@ -352,14 +415,12 @@ fh_deb_mongod() {
     list="$APT_SOURCES_DIR/mongodb-org-$ver.list"
     # The database needs this version: another MongoDB apt source (left by
     # the removed package) would make apt install its newer one instead.
-    # One-line (.list) and deb822 (.sources) files alike, under any name.
+    # One-line (.list) and deb822 (.sources) files alike, under any name;
+    # only entries apt uses (not commented out, not Enabled: no).
     if [ -n "$FH_MONGO_KEEP" ]; then
       for f in "$APT_SOURCES_DIR"/*.list "$APT_SOURCES_DIR"/*.sources; do
         [ -e "$f" ] && [ "$f" != "$list" ] || continue
-        case "${f##*/}" in
-          mongodb-org-*) ;;
-          *) as_root grep -qs 'repo\.mongodb\.org' "$f" || continue ;;
-        esac
+        fh_apt_source_is_mongo "$f" || continue
         die "the database needs MongoDB $FH_MONGO_KEEP, but $f is another MongoDB apt source, and apt would install that version instead. Remove it (sudo rm $f) and re-run. Nothing was installed."
       done
     fi
@@ -397,7 +458,7 @@ fh_deb_mongod() {
         || { as_root systemctl enable mongod >/dev/null 2>&1 && fixed "enabled mongod (start at boot)"; } \
         || warn "could not enable mongod; it won't start at boot (sudo systemctl enable mongod)"
     else
-      { as_root systemctl enable --now mongod && fixed "started mongod"; } \
+      { as_root systemctl enable --now mongod && FH_MONGOD_STARTED=1 && fixed "started mongod"; } \
         || die "mongod would not start: sudo journalctl -u mongod -n 50. $(fh_mongo_cpu_note)"
     fi
   else

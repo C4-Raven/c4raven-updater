@@ -32,7 +32,7 @@ new_env() {
   export FEDHUB_DOCKER_BASE=$T/opt/fedhub-docker FEDHUB_DOCKER_DB_DIR=$T/var/lib/fedhub-docker-mongodb
   export SYSTEMD_DIR=$T/systemd SYSTEMD_LIB_DIRS=$T/systemd-lib MONGOD_CONF=$T/etc/mongod.conf
   export APT_SOURCES_DIR=$T/etc/apt KEYRING_DIR=$T/keyrings YUM_REPOS_DIR=$T/etc/yum.repos.d
-  export FEDHUB_MONGOD_BIN=fake-mongod FEDHUB_WAIT_SECS=4 FEDHUB_TTY=$T/no-tty
+  export FEDHUB_MONGOD_BIN=fake-mongod FEDHUB_WAIT_SECS=4 FEDHUB_MONGO_SETTLE_SECS=0 FEDHUB_TTY=$T/no-tty
   export RAVEN_USER=$ME RAVEN_HOME=$T/raven RAVEN_ASSUME_SYSTEMD=1 NO_COLOR=1 RETRY_ATTEMPTS=1
   export OS_RELEASE=$T/os-release RAVEN_FIREWALL_RECORD=$T/fw-record FEDHUB_MONGOD_LOG=$T/var/log/mongod.log
   unset RAVEN_FIREWALL_REOPEN
@@ -205,7 +205,7 @@ for a in "$@"; do
   case "$a" in
     /*.deb) . "$T/fixture.sh"; make_fh_tree "$FEDHUB_ROOT"; b=${a##*/}; v=${b#takserver-fed-hub_}; echo "${v%_all.deb}" > "$ST/pkg-version" ;;
     mongodb-org) # like apt: the newest version among the MongoDB sources
-                 v=$(cat "$ST/mongod-version" 2>/dev/null || ls "$APT_SOURCES_DIR" | sed -n 's/^mongodb-org-\(.*\)\.list$/\1/p' | sort -V | tail -n 1)
+                 v=$(cat "$ST/mongod-version" 2>/dev/null || grep -l '^deb' "$APT_SOURCES_DIR"/mongodb-org-*.list 2>/dev/null | sed -n 's/^.*\/mongodb-org-\(.*\)\.list$/\1/p' | sort -V | tail -n 1)
                  printf '#!/bin/sh\n[ "$1" = --version ] && echo "db version v%s.4"\nexit 0\n' "$v" > "$T/shims/fake-mongod"; chmod +x "$T/shims/fake-mongod" ;;
     podman) ln -sf "$T/optbin/docker" "$T/shims/podman" ;;
   esac
@@ -234,7 +234,7 @@ exit 0
 EOF
   printf '#!/bin/bash\n[ "$1" = -I ] && echo "192.0.2.10 2001:db8::1"\n' > "$S/hostname"
   # mongosh: logs in unless the test made MongoDB refuse.
-  printf '#!/bin/bash\necho "mongosh $*" >> "$L/mongosh"\n[ -e "$ST/mongo-refuse" ] && exit 2\nexit 0\n' > "$S/mongosh"
+  printf '#!/bin/bash\necho "mongosh $*" >> "$L/mongosh"\ncase "$*" in *ping*) [ -e "$ST/mongo-down" ] && exit 1; exit 0 ;; esac\n[ -e "$ST/mongo-refuse" ] && exit 2\nexit 0\n' > "$S/mongosh"
   cat > "$S/curl" <<'EOF'
 #!/bin/bash
 echo "curl $*" >> "$L/calls"
@@ -769,7 +769,20 @@ test_deb_old_database_unrelated_source() {
   make_mongo_dir "$FEDHUB_MONGO_DATA" 6.0
   mkdir -p "$APT_SOURCES_DIR"; echo 'deb http://archive.ubuntu.com/ubuntu jammy main' > "$APT_SOURCES_DIR/other.list"
   printf 'Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\n' > "$APT_SOURCES_DIR/ubuntu.sources"
-  deb_install; expect_rc 0 "other apt sources (not MongoDB's) do not stop it"
+  # Switched off: a commented-out line, a disabled deb822 stanza.
+  echo '# deb [ signed-by=/x ] https://repo.mongodb.org/apt/ubuntu jammy/mongodb-org/7.0 multiverse' > "$APT_SOURCES_DIR/mongodb-org-7.0.list"
+  printf 'Types: deb\nURIs: https://repo.mongodb.org/apt/ubuntu\nSuites: jammy/mongodb-org/7.0\nEnabled: no\n' > "$APT_SOURCES_DIR/mongodb.sources"
+  deb_install; expect_rc 0 "other apt sources (not MongoDB's), and switched-off MongoDB ones, do not stop it"
+}
+
+test_deb_db_note_mongod_refused() {
+  make_mongo_dir "$FEDHUB_MONGO_DATA"; touch "$ST/mongo-down"
+  deb_install
+  check "unknown version, mongod started but not answering: the folder is not marked" test ! -e "$FEDHUB_MONGO_DATA/.c4raven-mongodb-version"
+  check "  ... says so" grep -q "is not marked as MongoDB 8.0's" <<< "$OUT"
+  rm "$ST/mongo-down"
+  deb_install
+  check "once it answers: marked" grep -qx 8.0 "$FEDHUB_MONGO_DATA/.c4raven-mongodb-version"
 }
 
 test_deb_mongo_key_pinned() {
@@ -1002,6 +1015,7 @@ t deb_db_unpinned_key test_deb_old_database_unpinned_key
 t deb_db_unknown      test_deb_old_database_unknown
 t deb_db_stale_source test_deb_old_database_stale_source
 t deb_db_other_source test_deb_old_database_unrelated_source
+t deb_db_note_refused test_deb_db_note_mongod_refused
 t firewall_record     test_firewall_record
 t firewall_resumed    test_firewall_new_hub_resumed
 t existing_certs      test_existing_certs_no_passwords

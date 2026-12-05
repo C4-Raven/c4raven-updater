@@ -39,7 +39,7 @@ new_env() {
   export FEDHUB_DOCKER_BASE=$T/opt/fedhub-docker FEDHUB_DOCKER_DB_DIR=$T/var/lib/fedhub-docker-mongodb
   export SYSTEMD_DIR=$T/systemd SYSTEMD_LIB_DIRS=$T/systemd-lib MONGOD_CONF=$T/etc/mongod.conf
   export APT_SOURCES_DIR=$T/etc/apt KEYRING_DIR=$T/keyrings YUM_REPOS_DIR=$T/etc/yum.repos.d
-  export FEDHUB_MONGOD_BIN=fake-mongod FEDHUB_MONGOSH_BIN=fake-mongosh FEDHUB_WAIT_SECS=4 FEDHUB_MONGO_WAIT_SECS=2
+  export FEDHUB_MONGOD_BIN=fake-mongod FEDHUB_MONGOSH_BIN=fake-mongosh FEDHUB_WAIT_SECS=4 FEDHUB_MONGO_WAIT_SECS=2 FEDHUB_MONGO_SETTLE_SECS=0
   export FEDHUB_TTY=$T/no-tty FEDHUB_ARCH=amd64
   unset RAVEN_FEDHUB_NEW_DATABASE RAVEN_FEDHUB_ENGINE RAVEN_FEDHUB_IMAGES RAVEN_OFFLINE_INSTALL
   export FEDHUB_MONGO44_BASE=$T/var/lib/fedhub-mongodb44 FEDHUB_MONGO_DATA=$T/var/lib/mongodb
@@ -244,6 +244,7 @@ EOF
 #!/bin/bash
 echo "mongosh $*" >> "$L/mongosh"
 [ -e "$ST/mongo-down" ] && exit 1
+case "$*" in *"ping: 1"*) exit 0 ;; esac
 [ -e "$ST/mongo-user" ] && [ "$(cat "$ST/mongo-user")" = "$FH_DB_PASS" ] && [ "$FH_DB_USER" = martiuser ] && exit 0
 exit 2
 EOF
