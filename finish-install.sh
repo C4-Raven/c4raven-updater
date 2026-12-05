@@ -456,7 +456,7 @@ if ! as_root test -f "$WEBROOT/index.html" || [[ "${REBUILD_UI:-0}" == 1 ]]; the
     fi
     as_app git -C "$APP_HOME/c4raven-ui" checkout -- src/_versions.ts 2>/dev/null || true
     as_root install -d -o "$APP_USER" -g "$APP_USER" -m 755 "$WEBROOT"
-    as_root rsync -a --no-perms --no-owner --no-group --omit-dir-times --delete "$APP_HOME/c4raven-ui/dist/" "$WEBROOT/"
+    as_root rsync -a --no-links --no-perms --no-owner --no-group --omit-dir-times --delete "$APP_HOME/c4raven-ui/dist/" "$WEBROOT/"
     as_root chown -R "$APP_USER:$APP_USER" "$WEBROOT"
     if command -v restorecon >/dev/null 2>&1; then as_root restorecon -R "$WEBROOT" || warn "restorecon failed on $WEBROOT"; fi
     as_app_sh "git -C $APP_HOME/c4raven-ui rev-parse --short HEAD > $(q "$DATA_DIR/.ui-deployed-commit")" || true

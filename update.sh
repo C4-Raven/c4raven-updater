@@ -364,7 +364,7 @@ if [[ "$SKIP_UI" != 1 ]]; then
         as_root test -f "$UI_SRC_DIR/dist/index.html" || die "The UI build produced no dist/index.html; the old UI is still deployed."
         log "Deploying UI to $UI_DEPLOY_DIR"
         as_root mkdir -p "$UI_DEPLOY_DIR"
-        as_root rsync -a --no-perms --no-owner --no-group --omit-dir-times --delete \
+        as_root rsync -a --no-links --no-perms --no-owner --no-group --omit-dir-times --delete \
             "$UI_SRC_DIR/dist/" "$UI_DEPLOY_DIR/" || die "UI deploy to $UI_DEPLOY_DIR failed (rsync exit $?)"
         [[ "$LAYOUT" == raven ]] && as_root chown -R "$RAVEN_USER:$RAVEN_USER" "$UI_DEPLOY_DIR"
         # SELinux (EL): files rsync creates under /var/www get the wrong label
