@@ -298,11 +298,20 @@ if ! as_app test -x "$MTX_DIR/mediamtx"; then
     x86_64) MTX_ARCH=amd64 ;; aarch64|arm64) MTX_ARCH=arm64 ;; armv7l|armv8l) MTX_ARCH=armv7 ;; *) MTX_ARCH="" ;;
   esac
   if [[ -n "$MTX_ARCH" && "$BACKEND" == source ]]; then
-    if retry as_app_sh "cd $(q "$WORKDIR") && poetry run lastversion --filter '~*linux_$MTX_ARCH' --only 1.13.0 -o $(q "$MTX_DIR/mediamtx.tar.gz") --assets download bluenviron/mediamtx" \
+    # The pinned release from its URL, checked against its SHA-256 before it
+    # is unpacked (the same sums as the installers' ih_mediamtx_sha256).
+    case "$MTX_ARCH" in
+      amd64) MTX_SHA256=a5d54f97265f2caf5822877b31f5ea86afedf17f489566dab5a8dd6c43f5acda ;;
+      arm64) MTX_SHA256=c8d62a28bb0a9a94b41e1e6df930c02b24c57f0f0c0005ef841e84071058cf22 ;;
+      armv7) MTX_SHA256=9e06c4b9c0f58c56670fe98846bbdb1b72e0cafae721c3afeeb073ca6b21386b ;;
+    esac
+    MTX_URL="https://github.com/bluenviron/mediamtx/releases/download/v1.13.0/mediamtx_v1.13.0_linux_$MTX_ARCH.tar.gz"
+    if retry as_app_sh "curl -fsSL $(q "$MTX_URL") -o $(q "$MTX_DIR/mediamtx.tar.gz") && echo $(q "$MTX_SHA256  $MTX_DIR/mediamtx.tar.gz") | sha256sum -c --quiet -" \
        && as_app_sh "cd $(q "$MTX_DIR") && tar -xf mediamtx.tar.gz && rm -f mediamtx.tar.gz"; then
-      fixed "downloaded mediamtx"
+      fixed "downloaded mediamtx 1.13.0 (SHA-256 checked)"
     else
-      warn "could not download mediamtx; video streaming won't work until it's in $MTX_DIR"
+      as_app rm -f "$MTX_DIR/mediamtx.tar.gz"
+      warn "could not download mediamtx 1.13.0, or it did not match its pinned SHA-256; video streaming won't work until it's in $MTX_DIR"
     fi
   else
     warn "mediamtx binary missing in $MTX_DIR"

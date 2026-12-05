@@ -102,6 +102,14 @@ check "finish-install.sh pins an existing checkout and a fresh clone" \
   bash -c '[ "$(grep -c "setup_repo_pin_checkout \"\$APP_HOME/c4raven-server\"" "$1")" -ge 2 ]' _ "$REPO/finish-install.sh"
 check "finish-install.sh pins an offline install" grep -q 'setup_repo_pin_venv "$PY"' "$REPO/finish-install.sh"
 
+echo "== other downloads are pinned"
+check "finish-install.sh does not pipe install.python-poetry.org into python" bash -c '! grep -v "^ *#" "$1" | grep -q "install.python-poetry.org"' _ "$REPO/finish-install.sh"
+check "finish-install.sh installs Poetry with pip --require-hashes" grep -q -- "--require-hashes --only-binary=:all: --no-deps" "$REPO/finish-install.sh"
+check "finish-install.sh checks mediamtx's SHA-256 for every arch it maps" \
+  bash -c 'for a in amd64 arm64 armv7; do grep -qE "^ +$a\) MTX_SHA256=[0-9a-f]{64} ;;" "$1" || exit 1; done; grep -q "sha256sum -c" "$1"' _ "$REPO/finish-install.sh"
+check "finish-install.sh no longer asks the GitHub API (lastversion) for mediamtx" bash -c '! grep -q "lastversion" "$1"' _ "$REPO/finish-install.sh"
+check "the MongoDB 4.4 image is pinned by digest" grep -qE '^FEDHUB_MONGO44_DIGEST=sha256:[0-9a-f]{64}$' "$REPO/lib/fedhub_engine.sh"
+
 echo
 echo "setup-pin-unit: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
