@@ -622,7 +622,7 @@ test_firewall_record() {
   rm -f "$ST/ufw-rules"; : > "$L/ufw"     # the admin deletes the rule
   run_fh; expect_rc 0 "re-run after the admin closed 9100-9102"
   check "  ... not reopened" bash -c '! grep -q "ufw allow" "$1"' _ "$L/ufw"
-  check "  ... says so" grep -q 'left closed' <<< "$OUT"
+  check "  ... says so, without claiming Raven opened it" bash -c 'grep -q "left closed (found closed by an earlier run, or closed by an admin)" <<< "$1" && ! grep -q "after Raven opened it" <<< "$1"' _ "$OUT"
   RAVEN_FIREWALL_REOPEN=1 run_fh; expect_rc 0 "RAVEN_FIREWALL_REOPEN=1"
   check "  ... reopens it" grep -q 'ufw allow 9100:9102/tcp' "$L/ufw"
   # A hub from before the record (no record, no "open" answer).

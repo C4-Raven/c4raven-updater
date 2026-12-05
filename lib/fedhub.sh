@@ -1086,11 +1086,11 @@ fh_fw_may_open() {
   local how=$1
   [ "${RAVEN_FIREWALL_REOPEN:-0}" = 1 ] && return 0
   if fh_fw_recorded; then
-    warn "$FH_FW_PORT is closed in $how, after Raven opened it, so it was left closed (Federation Hub's partners and admin console can't reach the hub). To open it again: RAVEN_FIREWALL_REOPEN=1 $FH_SELF"
+    warn "$FH_FW_PORT is closed in $how and was left closed (found closed by an earlier run, or closed by an admin), so Federation Hub's partners and admin console can't reach the hub. RAVEN_FIREWALL_REOPEN=1 $FH_SELF opens it"
     return 1
   fi
   [ "$(answers_get RAVEN_FEDHUB_FIREWALL)" = open ] && return 0
-  warn "$FH_FW_PORT is closed in $how. This hub is older than the record of the ports Raven opened, so it can't tell whether an admin closed it, and left it closed. If partners or the admin console should reach the hub: RAVEN_FIREWALL_REOPEN=1 $FH_SELF"
+  warn "$FH_FW_PORT is closed in $how. There is no record of Raven opening it (a hub from before 2.5.25), so it can't tell whether an admin closed it, and left it closed. If partners or the admin console should reach the hub: RAVEN_FIREWALL_REOPEN=1 $FH_SELF"
   fh_fw_record
   return 1
 }
