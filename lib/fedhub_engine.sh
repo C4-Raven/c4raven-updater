@@ -50,32 +50,81 @@ fh_old_db_dir() {
 # database from its own or the previous major version (featureCompatibilityVersion),
 # so this is what a reinstall has to match. In order:
 #  1. DIR/diagnostic.data: mongod writes its buildInfo into every metrics
-#     file, so the newest one names the last mongod that ran on DIR;
-#  2. the note install-fedhub.sh leaves in DIR ($FH_DB_NOTE);
+#     file, so the newest one names the last mongod that ran on DIR. Newest
+#     by name (metrics.<UTC time>-NNNNN), not by mtime; metrics.interim is
+#     skipped. But the note install-fedhub.sh leaves in DIR ($FH_DB_NOTE)
+#     wins when it is newer than that file: a too-new mongod that was
+#     started on DIR and refused it may still have written metrics.
+#  2. that note, when there are no metrics;
 #  3. the last "Build Info" line in mongod's log (LOG).
+# Runs as root on a folder others may write to, so it reads only regular
+# files (no symlinks, FIFOs or devices: lstat, then O_NOFOLLOW and fstat),
+# and at most 4 MB of each (the buildInfo is in a metrics file's first,
+# uncompressed chunk).
 FH_DB_DIR_VERSION_PY='
-import glob, os, re, sys
-d = sys.argv[1]
-files = glob.glob(os.path.join(d, "diagnostic.data", "metrics.*"))
-files.sort(key=lambda f: os.path.getmtime(f), reverse=True)
+import os, re, stat, sys
+d, note_name = sys.argv[1], sys.argv[2]
+CAP = 4 << 20
+def read(path):
+    """(the first CAP bytes, mtime) of a regular file; (None, None) otherwise."""
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return None, None
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None, None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, None
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            return fh.read(CAP), st.st_mtime
+    except OSError:
+        return None, None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+ddir = os.path.join(d, "diagnostic.data")
+names = []
+try:
+    if stat.S_ISDIR(os.lstat(ddir).st_mode):
+        name_re = re.compile(r"metrics\.[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}Z-[0-9]{5}")
+        names = sorted((n for n in os.listdir(ddir) if name_re.fullmatch(n)), reverse=True)
+except OSError:
+    pass
+note, note_mtime = None, None
+data, mt = read(os.path.join(d, note_name))
+if data is not None:
+    m = re.fullmatch(rb"\s*([0-9]+\.[0-9]+)\s*", data[:64])
+    if m:
+        note, note_mtime = m.group(1).decode(), mt
+newest_mtime = None
+if names:
+    _, newest_mtime = read(os.path.join(ddir, names[0]))
+if note and (newest_mtime is None or note_mtime > newest_mtime):
+    print(note)
+    sys.exit(0)
 # buildInfo is a BSON document whose first field is the string "version".
 pat = re.compile(rb"buildInfo\x00.{4}(?:.{0,64}?)\x02version\x00.{4}([0-9]+\.[0-9]+)\.[0-9]", re.S)
-for f in files[:4]:
-    try:
-        with open(f, "rb") as fh:
-            data = fh.read()
-    except OSError:
+for n in names[:4]:
+    data, _ = read(os.path.join(ddir, n))
+    if data is None:
         continue
     found = pat.findall(data)
     if found:
         print(found[-1].decode())
-        break
+        sys.exit(0)
+if note:
+    print(note)
 '
 fh_db_dir_version() {
   local d=$1 log=${2:-} v
   as_root test -d "$d" || return 0
-  v=$(as_root python3 -I -c "$FH_DB_DIR_VERSION_PY" "$d" 2>/dev/null || true)
-  [ -n "$v" ] || v=$(as_root cat "$d/${FH_DB_NOTE:-.c4raven-mongodb-version}" 2>/dev/null | head -n 1 || true)
+  v=$(as_root python3 -I -c "$FH_DB_DIR_VERSION_PY" "$d" "${FH_DB_NOTE:-.c4raven-mongodb-version}" 2>/dev/null || true)
+  if [ -z "$v" ] && ! command -v python3 >/dev/null 2>&1; then
+    v=$(as_root cat "$d/${FH_DB_NOTE:-.c4raven-mongodb-version}" 2>/dev/null | head -n 1 || true)
+  fi
   if [ -z "$v" ] && [ -n "$log" ]; then
     v=$(as_root grep -oE '"buildInfo":\{"version":"[0-9]+\.[0-9]+' "$log" 2>/dev/null | tail -n 1 | grep -oE '[0-9]+\.[0-9]+$' || true)
   fi

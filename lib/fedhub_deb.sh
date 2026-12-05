@@ -239,6 +239,15 @@ fh_mongo_repo_published() {
   curl -fsSL -o /dev/null --max-time 30 "$FEDHUB_MONGO_REPO_URL/$dist/dists/$path/Release" 2>/dev/null
 }
 
+# fh_mongo_next_major VERSION -> the MongoDB major release after VERSION
+# (4.4 -> 5.0, 7.0 -> 8.0), the one that opens its databases.
+fh_mongo_next_major() {
+  case "$1" in
+    4.4) echo 5.0 ;;
+    [0-9]*.0) echo "$(( ${1%%.*} + 1 )).0" ;;
+  esac
+}
+
 fh_deb_mongo_version_guard() {
   local dir have new repo
   FH_MONGO_REPO="" FH_MONGO_KEEP=""
@@ -247,7 +256,10 @@ fh_deb_mongo_version_guard() {
   repo=$(fh_mongo_repo); new=${repo%%$'\t'*}
   have=$(fh_db_dir_version "$dir" "$(fh_deb_mongod_log)")
   if [ -z "$have" ]; then
-    die "MongoDB is not installed, but $dir holds a database, and nothing says which MongoDB made it. MongoDB $new (what this system gets) can only open a database from MongoDB $new or the version before it, so nothing was changed. If you know its version, write it (for example 7.0) to $dir/$FH_DB_NOTE and re-run. To start with an empty database instead (Federation Hub only keeps the last few days of mission updates there; certificates, partners and policies are elsewhere), move that folder aside (sudo mv $dir $dir.old), create an empty one owned by mongodb, and re-run."
+    # As before 2.5.25: install what this system gets. mongod refuses a
+    # database it can't open and changes nothing in it.
+    warn "$dir holds a database, and nothing says which MongoDB made it; installing MongoDB $new, what this system gets. It opens a database from MongoDB $new or the version before it; if mongod won't start, the database is from another version (write it, for example 7.0, to $dir/$FH_DB_NOTE and re-run) and is left as it was."
+    return 0
   fi
   FH_MONGO_KEEP=$have
   if [ "$have" = "$new" ]; then
@@ -258,6 +270,14 @@ fh_deb_mongo_version_guard() {
   if [[ "$have" =~ ^[0-9]+\.0$ ]] && fh_mongo_repo_published "$repo"; then
     FH_MONGO_REPO=$repo
     ok "MongoDB: the database in $dir is from MongoDB $have, so MongoDB $have is installed, not $new"
+    return 0
+  fi
+  # No $have packages for this system (MongoDB publishes only 8.0 for noble),
+  # but $new is the next major version: it opens the database as it is.
+  if [ "$(fh_mongo_next_major "$have")" = "$new" ]; then
+    FH_MONGO_KEEP=$new
+    ok "MongoDB: the database in $dir is from MongoDB $have; MongoDB publishes no $have packages for this system, so MongoDB $new (the next major version, which opens it) is installed"
+    warn "MongoDB $new opens the MongoDB $have database with featureCompatibilityVersion $have. Once the hub works, raise it so the next upgrade can open it too: mongosh --eval 'db.adminCommand({setFeatureCompatibilityVersion: \"$new\", confirm: true})' (as the database admin). If mongod won't start, its featureCompatibilityVersion is older than $have: the data is left as it was."
     return 0
   fi
   die "MongoDB is not installed, but $dir holds a database made by MongoDB $have, and MongoDB publishes no $have packages for this system (it would get $new, which can't open it), so nothing was changed. Install MongoDB $have yourself and re-run, or move to MongoDB $new on a machine that still has $have (one major version at a time). To start with an empty database instead (Federation Hub only keeps the last few days of mission updates there), move that folder aside (sudo mv $dir $dir.old), create an empty one owned by mongodb, and re-run."
@@ -304,21 +324,22 @@ fh_mongo_key_fpr() {
     8.0) echo 4B0752C1BCA238C0B4EE14DC41DE058A4E7DCA05 ;;
   esac
 }
-# fh_mongo_key_check VERSION FILE -- 0 if FILE is that version's key (a
-# version with no pinned fingerprint passes, with a warning). FH_KEY_FPR: what
-# FILE holds.
+# fh_mongo_key_check VERSION FILE -- 0 if FILE holds exactly one key and it is
+# that version's pinned one. A second key appended to the file would be
+# trusted along with it, and a version with no pinned fingerprint has nothing
+# to check against: both are refused. FH_KEY_FPR: the primary key
+# fingerprint(s) FILE holds, space-separated.
 FH_KEY_FPR=""
 fh_mongo_key_check() {
   local want h
   want=$(fh_mongo_key_fpr "$1")
   h=$(mktemp -d)
-  FH_KEY_FPR=$(gpg --homedir "$h" --batch --show-keys --with-colons "$2" 2>/dev/null | awk -F: '$1 == "fpr" {print $10; exit}' || true)
+  FH_KEY_FPR=$(gpg --homedir "$h" --batch --show-keys --with-colons "$2" 2>/dev/null \
+    | awk -F: '$1 == "pub" {want = 1; next} $1 == "sub" {want = 0} $1 == "fpr" && want {print $10; want = 0}' \
+    | tr '\n' ' ' || true)
+  FH_KEY_FPR=${FH_KEY_FPR% }
   rm -rf "$h"
-  if [ -z "$want" ]; then
-    warn "no pinned fingerprint for MongoDB $1's signing key; trusting the one from pgp.mongodb.com ($FH_KEY_FPR)"
-    return 0
-  fi
-  [ "$FH_KEY_FPR" = "$want" ]
+  [ -n "$want" ] && [ "$FH_KEY_FPR" = "$want" ]
 }
 
 fh_deb_mongod() {
@@ -331,17 +352,27 @@ fh_deb_mongod() {
     list="$APT_SOURCES_DIR/mongodb-org-$ver.list"
     # The database needs this version: another MongoDB apt source (left by
     # the removed package) would make apt install its newer one instead.
+    # One-line (.list) and deb822 (.sources) files alike, under any name.
     if [ -n "$FH_MONGO_KEEP" ]; then
-      for f in "$APT_SOURCES_DIR"/mongodb-org-*.list; do
-        [ -e "$f" ] && [ "$f" != "$list" ] \
-          && die "the database needs MongoDB $FH_MONGO_KEEP, but $f is another MongoDB apt source, and apt would install that version instead. Remove it (sudo rm $f) and re-run. Nothing was installed."
+      for f in "$APT_SOURCES_DIR"/*.list "$APT_SOURCES_DIR"/*.sources; do
+        [ -e "$f" ] && [ "$f" != "$list" ] || continue
+        case "${f##*/}" in
+          mongodb-org-*) ;;
+          *) as_root grep -qs 'repo\.mongodb\.org' "$f" || continue ;;
+        esac
+        die "the database needs MongoDB $FH_MONGO_KEEP, but $f is another MongoDB apt source, and apt would install that version instead. Remove it (sudo rm $f) and re-run. Nothing was installed."
       done
     fi
     pkg_install curl gnupg ca-certificates || die "could not install curl/gnupg"
     if ! as_root test -s "$key"; then
       tmp=$(mktemp)
       retry curl -fsSL "https://pgp.mongodb.com/server-$ver.asc" -o "$tmp" || { rm -f "$tmp"; die "could not download MongoDB's signing key (network?)"; }
-      fh_mongo_key_check "$ver" "$tmp" || { rm -f "$tmp"; die "MongoDB's signing key from https://pgp.mongodb.com/server-$ver.asc is not the one expected (fingerprint ${FH_KEY_FPR:-unreadable}, not $(fh_mongo_key_fpr "$ver")); nothing was installed."; }
+      if ! fh_mongo_key_check "$ver" "$tmp"; then
+        rm -f "$tmp"
+        [ -n "$(fh_mongo_key_fpr "$ver")" ] \
+          || die "there is no pinned fingerprint for MongoDB $ver's signing key here, so it can't be checked; nothing was installed. Install MongoDB $ver yourself (https://www.mongodb.com/docs/manual/installation/) and re-run."
+        die "MongoDB's signing key from https://pgp.mongodb.com/server-$ver.asc is not the one expected (it holds ${FH_KEY_FPR:-no readable key}, not exactly $(fh_mongo_key_fpr "$ver")); nothing was installed."
+      fi
       as_root mkdir -p "$KEYRING_DIR"
       as_root gpg --dearmor --yes -o "$key" "$tmp" || { rm -f "$tmp"; die "gpg --dearmor of MongoDB's key failed"; }
       as_root chmod 644 "$key"

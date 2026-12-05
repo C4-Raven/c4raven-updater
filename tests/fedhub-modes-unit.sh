@@ -279,14 +279,16 @@ EOF
 case " $* " in
   *" --show-keys "*)
     f=${!#}
-    [ -e "$ST/bad-mongo-key" ] && { echo "fpr:::::::::0000000000000000000000000000000000000000:"; exit 0; }
+    [ -e "$ST/bad-mongo-key" ] && { printf 'pub:-:4096:1:X:1::::::sc:\nfpr:::::::::0000000000000000000000000000000000000000:\n'; exit 0; }
     case "$(cat "$f")" in
       *server-6.0*) p=39BD841E4BE5FB195A65400E6A26B1AE64C3C388 ;;
       *server-7.0*) p=E58830201F7DD82CD808AA84160D26BB1785BA38 ;;
       *server-8.0*) p=4B0752C1BCA238C0B4EE14DC41DE058A4E7DCA05 ;;
       *) p="" ;;
     esac
-    [ -z "$p" ] || echo "fpr:::::::::$p:"
+    [ -z "$p" ] || printf 'pub:-:4096:1:X:1::::::sc:\nfpr:::::::::%s:\nsub:-:4096:1:Y:1::::::e:\nfpr:::::::::1111111111111111111111111111111111111111:\n' "$p"
+    # A second key appended to the file.
+    [ -e "$ST/extra-mongo-key" ] && printf 'pub:-:4096:1:Z:1::::::sc:\nfpr:::::::::2222222222222222222222222222222222222222:\n'
     exit 0 ;;
 esac
 while [ "$#" -gt 0 ]; do [ "$1" = -o ] && { echo gpg > "$2"; }; shift; done

@@ -247,14 +247,16 @@ EOF
 case " $* " in
   *" --show-keys "*)
     f=${!#}
-    [ -e "$ST/bad-mongo-key" ] && { echo "fpr:::::::::0000000000000000000000000000000000000000:"; exit 0; }
+    [ -e "$ST/bad-mongo-key" ] && { printf 'pub:-:4096:1:X:1::::::sc:\nfpr:::::::::0000000000000000000000000000000000000000:\n'; exit 0; }
     case "$(cat "$f")" in
       *server-6.0*) p=39BD841E4BE5FB195A65400E6A26B1AE64C3C388 ;;
       *server-7.0*) p=E58830201F7DD82CD808AA84160D26BB1785BA38 ;;
       *server-8.0*) p=4B0752C1BCA238C0B4EE14DC41DE058A4E7DCA05 ;;
       *) p="" ;;
     esac
-    [ -z "$p" ] || echo "fpr:::::::::$p:"
+    [ -z "$p" ] || printf 'pub:-:4096:1:X:1::::::sc:\nfpr:::::::::%s:\nsub:-:4096:1:Y:1::::::e:\nfpr:::::::::1111111111111111111111111111111111111111:\n' "$p"
+    # A second key appended to the file.
+    [ -e "$ST/extra-mongo-key" ] && printf 'pub:-:4096:1:Z:1::::::sc:\nfpr:::::::::2222222222222222222222222222222222222222:\n'
     exit 0 ;;
 esac
 while [ "$#" -gt 0 ]; do [ "$1" = -o ] && { echo gpg > "$2"; }; shift; done
@@ -675,6 +677,26 @@ test_db_dir_version() {
   printf '{"t":{"$date":"x"},"s":"I","msg":"Build Info","attr":{"buildInfo":{"version":"6.0.9","gitVersion":"x"}}}\n{"msg":"Build Info","attr":{"buildInfo":{"version":"7.0.2"}}}\n' > "$T/mongod.log"
   check "else the last Build Info line of the log" test "$(fh_db_dir_version "$d" "$T/mongod.log")" = 7.0
   check "else nothing" test -z "$(fh_db_dir_version "$d")"
+
+  # Newest by name, not mtime; metrics.interim and anything not a regular file are skipped.
+  d=$T/db3; make_mongo_dir "$d" 6.0; make_mongo_dir "$T/db4" 7.0; make_mongo_dir "$T/db5" 8.0
+  M=$d/diagnostic.data
+  mv "$T/db4/diagnostic.data/metrics.2026-12-01T00-00-00Z-00000" "$M/metrics.2026-12-04T00-00-00Z-00000"
+  touch -d '2020-01-01' "$M/metrics.2026-12-04T00-00-00Z-00000"
+  check "the newest file by name wins, whatever its mtime" test "$(fh_db_dir_version "$d")" = 7.0
+  cp "$T/db5/diagnostic.data/metrics.2026-12-01T00-00-00Z-00000" "$M/metrics.interim"
+  check "  ... metrics.interim is not counted" test "$(fh_db_dir_version "$d")" = 7.0
+  ln -s "$T/db5/diagnostic.data/metrics.2026-12-01T00-00-00Z-00000" "$M/metrics.2026-12-05T00-00-00Z-00000"
+  check "  ... a symlink is not read" test "$(fh_db_dir_version "$d")" = 7.0
+  rm "$M/metrics.2026-12-05T00-00-00Z-00000"; mkfifo "$M/metrics.2026-12-05T00-00-00Z-00000"
+  check "  ... nor a FIFO (and it does not hang)" test "$(timeout 20 python3 -I -c "$FH_DB_DIR_VERSION_PY" "$d" .c4raven-mongodb-version)" = 7.0
+  rm "$M/metrics.2026-12-05T00-00-00Z-00000"
+  echo 8.0 > "$d/.c4raven-mongodb-version"; touch -d '2019-01-01' "$d/.c4raven-mongodb-version"
+  check "a note older than the newest metrics file: the metrics win" test "$(fh_db_dir_version "$d")" = 7.0
+  touch "$d/.c4raven-mongodb-version"
+  check "a note newer than it (a too-new mongod refused the folder): the note wins" test "$(fh_db_dir_version "$d")" = 8.0
+  rm "$d/.c4raven-mongodb-version"; echo 8.0 > "$T/elsewhere"; ln -s "$T/elsewhere" "$d/.c4raven-mongodb-version"
+  check "  ... but not a symlinked note" test "$(fh_db_dir_version "$d")" = 7.0
 }
 
 test_deb_old_database_same_version() {
@@ -704,11 +726,25 @@ test_deb_old_database_unpublished() {
 
 test_deb_old_database_unknown() {
   make_mongo_dir "$FEDHUB_MONGO_DATA"
-  deb_install; expect_rc 1 "a database nothing names the version of: stops"
-  check "  ... says how to name it" grep -q "$FEDHUB_MONGO_DATA/.c4raven-mongodb-version" <<< "$OUT"
-  check "  ... nothing installed" test ! -s "$L/apt"
-  echo 8.0 > "$FEDHUB_MONGO_DATA/.c4raven-mongodb-version"
-  deb_install; expect_rc 0 "  ... once named, installs"
+  deb_install; expect_rc 0 "a database nothing names the version of: installs what this system gets (as 2.5.24 did)"
+  check "  ... with a warning that says how to name it" grep -q "nothing says which MongoDB made it.*$FEDHUB_MONGO_DATA/.c4raven-mongodb-version" <<< "$OUT"
+  check "  ... the 8.0 repository" test -e "$APT_SOURCES_DIR/mongodb-org-8.0.list"
+}
+
+test_deb_old_database_one_major_below() {
+  make_mongo_dir "$FEDHUB_MONGO_DATA" 7.0; touch "$ST/no-release"
+  deb_install; expect_rc 0 "noble, a MongoDB 7.0 database, no 7.0 packages for noble: installs 8.0, which opens it"
+  check "  ... the 8.0 repository" test -e "$APT_SOURCES_DIR/mongodb-org-8.0.list"
+  check "  ... says why" grep -q "publishes no 7.0 packages for this system, so MongoDB 8.0 (the next major version, which opens it) is installed" <<< "$OUT"
+  check "  ... and about featureCompatibilityVersion" grep -q "featureCompatibilityVersion 7.0" <<< "$OUT"
+}
+
+test_deb_old_database_unpinned_key() {
+  set_os ubuntu jammy
+  make_mongo_dir "$FEDHUB_MONGO_DATA" 5.0
+  deb_install; expect_rc 1 "a MongoDB 5.0 database: 5.0's key has no pinned fingerprint: stops"
+  check "  ... says so" grep -q "no pinned fingerprint for MongoDB 5.0's signing key" <<< "$OUT"
+  check "  ... no key, no repository" bash -c '! ls "$1"/mongodb-server-* "$2"/mongodb-org-* 2>/dev/null' _ "$KEYRING_DIR" "$APT_SOURCES_DIR"
 }
 
 test_deb_old_database_stale_source() {
@@ -718,10 +754,22 @@ test_deb_old_database_stale_source() {
   deb_install; expect_rc 1 "another MongoDB apt source left behind: stops"
   check "  ... names it" grep -q "mongodb-org-7.0.list is another MongoDB apt source" <<< "$OUT"
   check "  ... mongodb-org not installed" bash -c '! grep -qw mongodb-org "$1" 2>/dev/null' _ "$L/apt"
-  rm "$APT_SOURCES_DIR/mongodb-org-7.0.list"; echo 7.0 > "$ST/mongod-version"
+  rm "$APT_SOURCES_DIR/mongodb-org-7.0.list"
+  printf 'Types: deb\nURIs: https://repo.mongodb.org/apt/ubuntu\nSuites: jammy/mongodb-org/7.0\n' > "$APT_SOURCES_DIR/mongodb.sources"
+  deb_install; expect_rc 1 "a deb822 .sources file for MongoDB, under another name: stops too"
+  check "  ... names it" grep -q "mongodb.sources is another MongoDB apt source" <<< "$OUT"
+  rm "$APT_SOURCES_DIR/mongodb.sources"; echo 7.0 > "$ST/mongod-version"
   deb_install; expect_rc 1 "apt still brings another version: stops before starting it"
   check "  ... says so" grep -q 'apt installed MongoDB 7.0, but the database' <<< "$OUT"
   check "  ... mongod not started" test ! -e "$ST/active/mongod"
+}
+
+test_deb_old_database_unrelated_source() {
+  set_os ubuntu jammy
+  make_mongo_dir "$FEDHUB_MONGO_DATA" 6.0
+  mkdir -p "$APT_SOURCES_DIR"; echo 'deb http://archive.ubuntu.com/ubuntu jammy main' > "$APT_SOURCES_DIR/other.list"
+  printf 'Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\n' > "$APT_SOURCES_DIR/ubuntu.sources"
+  deb_install; expect_rc 0 "other apt sources (not MongoDB's) do not stop it"
 }
 
 test_deb_mongo_key_pinned() {
@@ -729,7 +777,11 @@ test_deb_mongo_key_pinned() {
   deb_install; expect_rc 1 "MongoDB's key with another fingerprint: stops"
   check "  ... says so" grep -q 'is not the one expected' <<< "$OUT"
   check "  ... no key, no repository" bash -c '! ls "$1"/mongodb-server-* "$2"/mongodb-org-* 2>/dev/null' _ "$KEYRING_DIR" "$APT_SOURCES_DIR"
-  rm "$ST/bad-mongo-key"
+  rm "$ST/bad-mongo-key"; touch "$ST/extra-mongo-key"
+  deb_install; expect_rc 1 "MongoDB's key with another key appended: stops"
+  check "  ... says what the file holds" grep -q 'holds 4B0752C1BCA238C0B4EE14DC41DE058A4E7DCA05 2222222222222222222222222222222222222222' <<< "$OUT"
+  check "  ... no key, no repository" bash -c '! ls "$1"/mongodb-server-* "$2"/mongodb-org-* 2>/dev/null' _ "$KEYRING_DIR" "$APT_SOURCES_DIR"
+  rm "$ST/extra-mongo-key"
   deb_install; expect_rc 0 "the right key: installs"
 }
 
@@ -945,8 +997,11 @@ t deb_mongo_key       test_deb_mongo_key_pinned
 t deb_db_same         test_deb_old_database_same_version
 t deb_db_older        test_deb_old_database_older_version
 t deb_db_unpublished  test_deb_old_database_unpublished
+t deb_db_major_below  test_deb_old_database_one_major_below
+t deb_db_unpinned_key test_deb_old_database_unpinned_key
 t deb_db_unknown      test_deb_old_database_unknown
 t deb_db_stale_source test_deb_old_database_stale_source
+t deb_db_other_source test_deb_old_database_unrelated_source
 t firewall_record     test_firewall_record
 t firewall_resumed    test_firewall_new_hub_resumed
 t existing_certs      test_existing_certs_no_passwords
