@@ -656,6 +656,7 @@ PY_FLOOR_VERSION=""
 # shellcheck disable=SC2034  # PY_FLOOR_VERSION is read by update.sh
 python_floor_ok() {
   PY_FLOOR_VERSION=""
+  # shellcheck disable=SC2016  # $1 is for the inner bash
   as_user "$1" test -x "$2" 2>/dev/null || as_user "$1" bash -c 'command -v "$1"' _ "$2" >/dev/null 2>&1 || return 2
   PY_FLOOR_VERSION=$(as_user "$1" "$2" -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])' 2>/dev/null) || return 1
   as_user "$1" "$2" -c 'import sys; sys.exit(0 if (3, 11, 5) <= sys.version_info[:3] and sys.version_info[:2] < (3, 15) else 1)' 2>/dev/null
@@ -727,12 +728,13 @@ setup_repo_pin_checkout() {
 # that release's commit, or master), whatever SETUP_REPO_RAW is set to. For
 # a file the admin's own SETUP_REPO_RAW (a local checkout) does not have.
 setup_repo_pinned_raw() {
-  (
-    SETUP_REPO_RAW_AUTO=1
-    SETUP_REPO_RAW="$SETUP_REPO_RAW_BASE/master"
-    setup_repo_pin_checkout "$1" "$2" >&2
-    printf '%s' "$SETUP_REPO_RAW"
-  )
+  local saved_raw="$SETUP_REPO_RAW" saved_auto="$SETUP_REPO_RAW_AUTO"
+  SETUP_REPO_RAW_AUTO=1
+  SETUP_REPO_RAW="$SETUP_REPO_RAW_BASE/master"
+  setup_repo_pin_checkout "$1" "$2" >&2
+  printf '%s' "$SETUP_REPO_RAW"
+  SETUP_REPO_RAW="$saved_raw"
+  SETUP_REPO_RAW_AUTO="$saved_auto"
 }
 
 # setup_repo_pin_venv PYTHON OWNER -- for the offline layout (a venv from the
