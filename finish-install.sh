@@ -376,7 +376,9 @@ if ! as_root grep -q "stream {" "$NGINX_CONF"; then
   NGINX_CHANGED=1; fixed "added the stream {} block to $NGINX_CONF"
 fi
 if ! as_root test -f /etc/nginx/proxy_params; then
-  fetch rpm/proxy_params /etc/nginx/proxy_params && { NGINX_CHANGED=1; fixed "added /etc/nginx/proxy_params"; }
+  # packaging/rpm/ since setup 2.5.26; rpm/ in releases before it (a pinned tag).
+  { fetch packaging/rpm/proxy_params /etc/nginx/proxy_params || fetch rpm/proxy_params /etc/nginx/proxy_params; } \
+    && { NGINX_CHANGED=1; fixed "added /etc/nginx/proxy_params"; }
 fi
 subst_certs() {
   as_root sed -i -e "s~SERVER_CERT_FILE~$DATA_DIR/ca/certs/raven/raven.pem~g" \
