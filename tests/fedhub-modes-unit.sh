@@ -1096,6 +1096,43 @@ test_rpm_on_docker_hub() {
   check "  ... names the docker install" has "already installed here as the docker release"
 }
 
+test_rpm_offline_preinstalled() {
+  # The Federation Hub bundle's install-el9.sh installs MongoDB, mongosh, Java
+  # and the rpm from its own folder first; install-fedhub.sh then needs no
+  # network and no dnf.
+  set_rocky; touch "$ST/no-java"; echo 8.0 > "$ST/mongod-version"
+  RPM=$(make_rpm "$T/rel dir" "$RPMV")
+  dnf install -y -q mongodb-org mongodb-mongosh java-17-openjdk-headless "$RPM"
+  : > "$L/dnf"; : > "$L/calls"
+  export RAVEN_OFFLINE_INSTALL=1
+  run_fh --artifact "$RPM" --host fh.example.test; expect_rc 0 "offline, everything installed by the bundle"
+  check "  ... no dnf" test ! -s "$L/dnf"
+  check "  ... no curl (no key, no repository probe)" bash -c '! grep -q "^curl" "$1"' _ "$L/calls"
+  check "  ... no MongoDB repository or key written" bash -c '[ -z "$(ls -A "$1" 2>/dev/null)" ] && [ -z "$(ls -A "$2" 2>/dev/null)" ]' _ "$YUM_REPOS_DIR" "$T/rpm-gpg"
+  check "  ... hub started" test -e "$ST/active/federation-hub"
+}
+
+test_rpm_offline_no_mongod() {
+  set_rocky
+  export RAVEN_OFFLINE_INSTALL=1
+  rpm_install; expect_rc 1 "offline, MongoDB not installed: stops"
+  check "  ... points at the bundle's install-el9.sh" has "install-el9.sh"
+  check "  ... no curl, no repository, no key" bash -c '! grep -qs "^curl" "$1" && [ -z "$(ls -A "$2" 2>/dev/null)" ] && [ -z "$(ls -A "$3" 2>/dev/null)" ]' _ "$L/calls" "$YUM_REPOS_DIR" "$T/rpm-gpg"
+}
+
+test_rpm_offline_no_avx() {
+  # No AVX: install-el9.sh installs podman (not MongoDB); 4.4 comes from images/.
+  set_rocky; set_cpu no-avx; use_podman
+  RPM=$(make_rpm "$T/rel dir" "$RPMV")
+  dnf install -y -q mongodb-mongosh java-17-openjdk-headless "$RPM"
+  : > "$L/dnf"; : > "$L/calls"
+  export RAVEN_OFFLINE_INSTALL=1 RAVEN_FEDHUB_IMAGES=$T/images; mkdir -p "$T/images"
+  touch "$T/images/docker.io_library_mongo_4.4.tar"
+  run_fh --artifact "$RPM" --host fh.example.test; expect_rc 0 "offline, no AVX: MongoDB 4.4 from the bundle's image"
+  check "  ... loaded, not pulled" bash -c 'grep -q "^podman load" "$1" && ! grep -q "^podman pull" "$1"' _ "$L/podman"
+  check "  ... no dnf, no curl" bash -c '[ ! -s "$1" ] && ! grep -q "^curl" "$2"' _ "$L/dnf" "$L/calls"
+}
+
 t docker_other_version   test_docker_other_version_refused
 t docker_upgrade         test_docker_upgrade_carries_state
 t docker_reinstall       test_docker_reinstall_reuses_db_password
@@ -1143,6 +1180,9 @@ t rpm_selinux            test_rpm_selinux
 t rpm_no_avx             test_rpm_no_avx
 t rpm_old_database       test_rpm_old_database
 t rpm_on_docker_hub      test_rpm_on_docker_hub
+t rpm_offline            test_rpm_offline_preinstalled
+t rpm_offline_no_mongod  test_rpm_offline_no_mongod
+t rpm_offline_no_avx     test_rpm_offline_no_avx
 
 echo
 pass=$(grep -c '^PASS' "$RESULTS"); fail=$(grep -c '^FAIL' "$RESULTS")

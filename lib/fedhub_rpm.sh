@@ -87,6 +87,12 @@ fh_rpm_mongod() {
     rel=${suite#* }; rel=${rel%% *}; arch=${suite##* }
     key="$RPM_GPG_DIR/RPM-GPG-KEY-mongodb-server-$ver"
     file="$YUM_REPOS_DIR/mongodb-org-$ver.repo"
+    # The offline bundle (install-el9.sh) installs MongoDB from its own
+    # folder first. Without it, there is nothing to fetch the key or the
+    # packages from: say so, and write no internet repository.
+    if [ "${RAVEN_OFFLINE_INSTALL:-0}" = 1 ]; then
+      die "MongoDB is not installed, and this is an offline install (no internet to get MongoDB $ver from). Run the Federation Hub bundle's install-el9.sh, which installs it from the bundle. Nothing was installed."
+    fi
     # The database needs this version: another MongoDB repository (left by
     # the removed package, or TAK's 6.0 mongodb-org.repo copied there) would
     # make dnf install its version instead.
