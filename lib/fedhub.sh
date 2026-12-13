@@ -194,6 +194,72 @@ PY
   esac
 }
 
+# fh_hub_java_need -> the Java major version the installed Federation Hub's
+# jars were compiled for (class file major - 44), at least 17: 5.8 is Java 17,
+# 5.9 is Java 25. Read from the jars, so a later release needs no change here.
+fh_hub_java_need() {
+  local jar n=""
+  for jar in "$FEDHUB_ROOT/jars/federation-hub-manager.jar" "$FEDHUB_ROOT/jars/federation-hub-broker.jar"; do
+    as_root test -f "$jar" || continue
+    n=$(as_root python3 -I -c 'import sys, zipfile
+best = 0
+z = zipfile.ZipFile(sys.argv[1])
+for n in z.namelist():
+    if n.endswith(".class") and "tak/" in n and "META-INF/versions" not in n and "BOOT-INF/lib" not in n:
+        b = z.open(n).read(8)
+        if b[:4] == b"\xca\xfe\xba\xbe":
+            best = max(best, int.from_bytes(b[6:8], "big") - 44)
+print(best)' "$jar" 2>/dev/null || true)
+    [ -n "$n" ] && [ "$n" -gt 0 ] 2>/dev/null && break
+  done
+  [ "${n:-0}" -ge 17 ] 2>/dev/null || n=17
+  printf '%s' "$n"
+}
+
+# fh_java_bin N -> the java binary of an installed Java N, or nothing.
+fh_java_bin() {
+  local b v
+  for b in /usr/lib/jvm/java-"$1"-openjdk*/bin/java /usr/lib/jvm/jre-"$1"-openjdk*/bin/java /usr/lib/jvm/*-"$1"-*/bin/java; do
+    [ -x "$b" ] || continue
+    b=$(readlink -f "$b")
+    v=$("$b" -version 2>&1 | sed -n 's/.*version "\([0-9][0-9]*\).*/\1/p' | head -n 1)
+    [ "$v" = "$1" ] && { printf '%s' "$b"; return 0; }
+  done
+  return 0
+}
+
+# fh_hub_java -- the default java runs the installed hub: the Java its jars
+# were built for (installed if missing) (java-N-openjdk-headless / openjdk-N-jre-headless) and makes it the
+# default `java` (the hub's scripts and the manager jar run plain `java`).
+fh_hub_java() {
+  local need have bin pkg alt=alternatives
+  need=$(fh_hub_java_need)
+  have=$(fh_java_major)
+  # The version it was built for, where installed (a newer default Java may
+  # not run an older hub); else any newer one; else install it.
+  if [ "$have" = "$need" ]; then
+    ok "Java $have (this Federation Hub needs Java $need)"
+    return 0
+  fi
+  if [ "$DISTRO_FAMILY" = rhel ]; then pkg="java-$need-openjdk-headless"
+  else pkg="openjdk-$need-jre-headless"; alt=update-alternatives; fi
+  bin=$(fh_java_bin "$need")
+  if [ -z "$bin" ] && [ "$have" -gt "$need" ] 2>/dev/null; then
+    ok "Java $have (this Federation Hub was built for Java $need)"
+    return 0
+  fi
+  if [ -z "$bin" ]; then
+    pkg_install "$pkg" || die "this Federation Hub needs Java $need, and $pkg could not be installed. Install it (sudo ${PKG_MGR:-dnf} install $pkg) and re-run."
+    bin=$(fh_java_bin "$need")
+  fi
+  [ -n "$bin" ] || die "installed $pkg but found no Java $need under /usr/lib/jvm."
+  if [ "$(fh_java_major)" != "$need" ]; then
+    as_root "$alt" --set java "$bin" >/dev/null \
+      || die "could not make Java $need the default java ($alt --set java $bin)."
+  fi
+  fixed "Java $(fh_java_major) is the default java (this Federation Hub needs Java $need; it was $have)"
+}
+
 # fh_zip_inner ZIP -> the name, inside ZIP, of the Federation Hub package it
 # wraps (TAK.gov ships some releases as a zip holding the .rpm/.deb, or the
 # Docker release zip): this family's package first, then the Docker zip, then

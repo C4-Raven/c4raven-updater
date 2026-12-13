@@ -227,6 +227,7 @@ fh_rpm_install() {
   fh_rpm_preflight "${1:-}"
   fh_rpm_prereqs
   fh_rpm_package "${1:-}"
+  fh_hub_java
   fh_deb_mongo_auth
   fh_certs
   log "Federation Hub configuration"

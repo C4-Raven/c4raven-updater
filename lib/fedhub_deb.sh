@@ -820,6 +820,7 @@ fh_deb_install() {
   fh_deb_preflight "${1:-}"
   fh_deb_prereqs
   fh_deb_package "${1:-}"
+  fh_hub_java
   fh_deb_mongo_auth
   fh_certs
   log "Federation Hub configuration"
