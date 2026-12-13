@@ -93,8 +93,9 @@ cd files || exit 1
 [ -e ca.pem ] || exit 1
 openssl genrsa -aes256 -passout env:PASS -out "$2.key" 2048 2>/dev/null || exit 1
 openssl req -new -key "$2.key" -passin env:PASS -subj "/CN=$2" -out "$2.csr" 2>/dev/null || exit 1
-eku=clientAuth; [ "$1" = server ] && eku=clientAuth,serverAuth
-openssl x509 -req -in "$2.csr" -CA ca.pem -CAkey ca-do-not-share.key -CAcreateserial -days 30 -extfile <(printf "extendedKeyUsage=%s\n" "$eku") -out "$2.pem" 2>/dev/null || exit 1
+ext="extendedKeyUsage=clientAuth"; [ "$1" = server ] && ext="extendedKeyUsage=clientAuth,serverAuth\nsubjectAltName=DNS:$2"
+[ -w ../config.cfg ] || [ ! -e ../config.cfg ] || ext="extendedKeyUsage=clientAuth,serverAuth"   # 5.9: a read-only config.cfg loses the SAN
+openssl x509 -req -in "$2.csr" -CA ca.pem -CAkey ca-do-not-share.key -CAcreateserial -days 30 -extfile <(printf "$ext\n") -out "$2.pem" 2>/dev/null || exit 1
 echo jks > "$2.jks"; echo "p12 $2 $(date +%s%N)" > "$2.p12"
 echo "makeCert $*" >> "$L/calls"
 EOF
@@ -658,6 +659,26 @@ test_federate_cert_server_use() {
   check "  ... then left alone" bash -c '! grep -q "makeCert" "$1"' _ "$L/calls"
 }
 
+test_server_cert_san() {
+  deb_install; expect_rc 0 "install"
+  local f=$FEDHUB_ROOT/certs/files c=$FEDHUB_ROOT/certs/config.cfg
+  check "the hub's server certificate names the host" bash -c 'openssl x509 -in "$1" -noout -ext subjectAltName | grep -q "DNS:fh.example.test"' _ "$f/fh.example.test.pem"
+  # 5.9: config.cfg read-only, and a server certificate issued without its SAN.
+  echo "[ server ]" > "$c"; chmod 444 "$c"
+  ( cd "$f" && rm -f fh.example.test.* fh.example.test-* && cd .. && L=$L PASS=x STATE=x bash ./makeCert.sh server fh.example.test >/dev/null )
+  check "  (a server certificate without SAN to start from)" bash -c '! openssl x509 -in "$1" -noout -ext subjectAltName 2>/dev/null | grep -q DNS:' _ "$f/fh.example.test.pem"
+  : > "$L/calls"
+  run_fh --yes; expect_rc 0 "re-run with a read-only config.cfg and a SAN-less server certificate"
+  check "  ... config.cfg made writable" test -w "$c"
+  check "  ... server certificate reissued with its SAN" bash -c 'openssl x509 -in "$1" -noout -ext subjectAltName | grep -q "DNS:fh.example.test"' _ "$f/fh.example.test.pem"
+  check "  ... old one kept" bash -c 'ls "$1"/fh.example.test.pem.no-san-* >/dev/null' _ "$f"
+  check "  ... same CA" bash -c '! grep -q makeRootCa "$1"' _ "$L/calls"
+  check "  ... hub restarted to load it" grep -q "restarted federation-hub" <<< "$OUT"
+  : > "$L/calls"
+  run_fh --yes
+  check "  ... then left alone" bash -c '! grep -q "makeCert" "$1"' _ "$L/calls"
+}
+
 test_bridge_restart_units() {
   local out d=$RAVEN_HOME/data
   out=$(load_libs; bridge_restart_units "$SYSTEMD_DIR" "$d" "$ME" 2>&1)
@@ -1117,6 +1138,7 @@ t port_timeout        test_port_timeout
 t letsencrypt_ui      test_letsencrypt_ui
 t unencrypted_key     test_unencrypted_key_refresh
 t federate_cert_eku  test_federate_cert_server_use
+t server_cert_san    test_server_cert_san
 t host_change         test_host_change
 t resolve_host        test_resolve_host
 t firewall_failure    test_firewall_failure

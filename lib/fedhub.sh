@@ -613,6 +613,22 @@ fh_certs() {
     fh_cert_sh "./makeRootCa.sh --ca-name $(fh_q "$FEDHUB_CA_NAME")" || die "makeRootCa.sh failed (output above)."
     FH_CHANGED=1; fixed "created the Federation Hub CA ($FEDHUB_CA_NAME)"
   fi
+  # Federation Hub 5.9's package installs config.cfg read-only (0444). makeCert.sh
+  # copies it to files/config-<name>.cfg and appends the server certificate's
+  # subjectAltName to the copy; on a read-only copy that append fails without
+  # stopping the script, so the certificate has no SAN, and Raven's bridge,
+  # which reaches the broker by HOST, is refused ("call host does not match SSL
+  # server name"; an IP address needs an IP SAN). Make it writable, drop stale
+  # read-only copies, and reissue a server certificate that came out without
+  # its SAN (same CA: partners trust the CA, not the certificate).
+  fh_cert_sh "chmod u+w config.cfg 2>/dev/null; for c in files/config-*.cfg; do [ -e \"\$c\" ] && [ ! -w \"\$c\" ] && rm -f \"\$c\"; done; true" \
+    || warn "could not make $FH_CERTS/config.cfg writable; new certificates may lack their subjectAltName"
+  if as_root test -s "$FH_FILES/$HOST.pem" \
+     && ! as_root openssl x509 -in "$FH_FILES/$HOST.pem" -noout -ext subjectAltName 2>/dev/null | grep -qE 'DNS:|IP Address:'; then
+    local sanstamp; sanstamp=$(date +%Y%m%d-%H%M%S)
+    as_root bash -c 'cd "$1" && for f in "$2".* "$2"-* "config-$2.cfg"; do [ -e "$f" ] && mv "$f" "$f.no-san-$3"; done; true' _ "$FH_FILES" "$HOST" "$sanstamp"
+    fixed "the server certificate for $HOST had no subjectAltName (Federation Hub 5.9's read-only config.cfg), so Raven can't reach the broker by that name; reissuing it (old files kept as *.no-san-$sanstamp)"
+  fi
   if ! as_root test -s "$FH_FILES/$HOST.jks"; then
     fh_cert_sh "./makeCert.sh server $(fh_q "$HOST")" || die "makeCert.sh server $HOST failed (output above)."
     FH_CHANGED=1; fixed "issued the Federation Hub server certificate for $HOST"

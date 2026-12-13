@@ -108,8 +108,9 @@ cd files || exit 1
 [ -e ca.pem ] || exit 1
 openssl genrsa -aes256 -passout env:PASS -out "$2.key" 2048 2>/dev/null || exit 1
 openssl req -new -key "$2.key" -passin env:PASS -subj "/CN=$2" -out "$2.csr" 2>/dev/null || exit 1
-eku=clientAuth; [ "$1" = server ] && eku=clientAuth,serverAuth
-openssl x509 -req -in "$2.csr" -CA ca.pem -CAkey ca-do-not-share.key -CAcreateserial -days 30 -extfile <(printf "extendedKeyUsage=%s\n" "$eku") -out "$2.pem" 2>/dev/null || exit 1
+ext="extendedKeyUsage=clientAuth"; [ "$1" = server ] && ext="extendedKeyUsage=clientAuth,serverAuth\nsubjectAltName=DNS:$2"
+[ -w ../config.cfg ] || [ ! -e ../config.cfg ] || ext="extendedKeyUsage=clientAuth,serverAuth"   # 5.9: a read-only config.cfg loses the SAN
+openssl x509 -req -in "$2.csr" -CA ca.pem -CAkey ca-do-not-share.key -CAcreateserial -days 30 -extfile <(printf "$ext\n") -out "$2.pem" 2>/dev/null || exit 1
 echo jks > "$2.jks"; echo "p12 $2 $(date +%s%N)" > "$2.p12"
 echo "makeCert $*" >> "$L/calls"
 EOF
