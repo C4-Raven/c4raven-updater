@@ -584,9 +584,10 @@ fh_cert_sh() {
 }
 
 # ---- certificates (both modes) ------------------------------------------------------------
-# A dedicated CA for the hub, a server certificate for HOST, and two client
-# certificates: fedhub-admin (admin API on 9100, and the browser login) and
-# raven-federate (Raven's FIG connection to the broker on 9102), each with an
+# A dedicated CA for the hub, a server certificate for HOST, a client
+# certificate fedhub-admin (admin API on 9100, and the browser login) and
+# raven-federate (Raven's FIG connection to the broker on 9102; client + server
+# use, which Federation Hub 5.9 requires of a federate), each with an
 # unencrypted copy of its key for Raven. Each piece only if it's missing.
 # fh_cert_passwords -- CAPASS and PASS, generated once into FH_PWFILE (0600,
 # owned by the certificates' owner) and reused on every later run.
@@ -616,10 +617,24 @@ fh_certs() {
     fh_cert_sh "./makeCert.sh server $(fh_q "$HOST")" || die "makeCert.sh server $HOST failed (output above)."
     FH_CHANGED=1; fixed "issued the Federation Hub server certificate for $HOST"
   fi
+  # Federation Hub 5.9 refuses a federate whose certificate lacks the serverAuth
+  # extended key usage ("does not have the serverAuth extended key usage"):
+  # raven-federate is a "server" certificate (clientAuth + serverAuth, which 5.8
+  # takes too); one issued as client-only by an earlier run is reissued from the
+  # same CA (the hub trusts by CA, so nothing else changes). fedhub-admin stays
+  # a client certificate (the admin API and browser login).
+  if as_root test -s "$FH_FILES/$FEDHUB_FEDERATE_CN.pem" \
+     && ! as_root openssl x509 -in "$FH_FILES/$FEDHUB_FEDERATE_CN.pem" -noout -ext extendedKeyUsage 2>/dev/null | grep -q 'Server Authentication'; then
+    local stamp; stamp=$(date +%Y%m%d-%H%M%S)
+    as_root bash -c 'cd "$1" && for f in "$2".*  "$2"-*; do [ -e "$f" ] && mv "$f" "$f.client-only-$3"; done; true' _ "$FH_FILES" "$FEDHUB_FEDERATE_CN" "$stamp"
+    fixed "$FEDHUB_FEDERATE_CN's certificate was client-only, which Federation Hub 5.9 refuses; reissuing it for client and server use (old files kept as *.client-only-$stamp)"
+  fi
   for cn in "$FEDHUB_ADMIN_CN" "$FEDHUB_FEDERATE_CN"; do
     if ! as_root test -s "$FH_FILES/$cn.pem" || ! as_root test -s "$FH_FILES/$cn.key"; then
-      fh_cert_sh "./makeCert.sh client $cn" || die "makeCert.sh client $cn failed (output above)."
-      FH_CHANGED=1; fixed "issued the client certificate $cn"
+      local kind=client
+      [ "$cn" = "$FEDHUB_FEDERATE_CN" ] && kind=server
+      fh_cert_sh "./makeCert.sh $kind $cn" || die "makeCert.sh $kind $cn failed (output above)."
+      FH_CHANGED=1; fixed "issued the $kind certificate $cn"
     fi
     # The unencrypted copy must belong to the current certificate: (re)write
     # it when it is missing, older than the .pem (the certificate was

@@ -93,7 +93,8 @@ cd files || exit 1
 [ -e ca.pem ] || exit 1
 openssl genrsa -aes256 -passout env:PASS -out "$2.key" 2048 2>/dev/null || exit 1
 openssl req -new -key "$2.key" -passin env:PASS -subj "/CN=$2" -out "$2.csr" 2>/dev/null || exit 1
-openssl x509 -req -in "$2.csr" -CA ca.pem -CAkey ca-do-not-share.key -CAcreateserial -days 30 -out "$2.pem" 2>/dev/null || exit 1
+eku=clientAuth; [ "$1" = server ] && eku=clientAuth,serverAuth
+openssl x509 -req -in "$2.csr" -CA ca.pem -CAkey ca-do-not-share.key -CAcreateserial -days 30 -extfile <(printf "extendedKeyUsage=%s\n" "$eku") -out "$2.pem" 2>/dev/null || exit 1
 echo jks > "$2.jks"; echo "p12 $2 $(date +%s%N)" > "$2.p12"
 echo "makeCert $*" >> "$L/calls"
 EOF
@@ -634,6 +635,29 @@ test_unencrypted_key_refresh() {
   check "  ... then left alone" bash -c '! grep -q "wrote the unencrypted key" <<< "$1"' _ "$OUT"
 }
 
+test_federate_cert_server_use() {
+  deb_install; expect_rc 0 "install"
+  local f=$FEDHUB_ROOT/certs/files
+  check "raven-federate issued as a server certificate (Federation Hub 5.9 wants serverAuth)" grep -qx "makeCert server raven-federate" "$L/calls"
+  check "fedhub-admin stays a client certificate" grep -qx "makeCert client fedhub-admin" "$L/calls"
+  check "  ... so raven-federate has client and server use" bash -c 'openssl x509 -in "$1" -noout -ext extendedKeyUsage | grep -q "Server Authentication"' _ "$f/raven-federate.pem"
+  # One issued client-only by an earlier version: reissued from the same CA.
+  ( cd "$f" && rm -f raven-federate.* raven-federate-* && cd .. && L=$L PASS=x STATE=x bash ./makeCert.sh client raven-federate >/dev/null )
+  check "  (a client-only raven-federate to start from)" test -s "$f/raven-federate.pem"
+  local old; old=$(openssl x509 -in "$f/raven-federate.pem" -noout -fingerprint)
+  : > "$L/calls"
+  run_fh --yes; expect_rc 0 "re-run with a client-only raven-federate"
+  check "  ... reissued for server use" bash -c 'openssl x509 -in "$1" -noout -ext extendedKeyUsage | grep -q "Server Authentication"' _ "$f/raven-federate.pem"
+  check "  ... it is a new certificate" test "$(openssl x509 -in "$f/raven-federate.pem" -noout -fingerprint)" != "$old"
+  check "  ... the old one kept" bash -c 'ls "$1"/raven-federate.pem.client-only-* >/dev/null' _ "$f"
+  check "  ... same CA kept" bash -c '! grep -q makeRootCa "$1"' _ "$L/calls"
+  check "  ... said why" grep -q "client-only, which Federation Hub 5.9 refuses" <<< "$OUT"
+  check "  ... and Raven gets the new copy" cmp -s "$f/raven-federate.pem" "$RAVEN_HOME/data/fedhub/raven-federate.pem"
+  : > "$L/calls"
+  run_fh --yes
+  check "  ... then left alone" bash -c '! grep -q "makeCert" "$1"' _ "$L/calls"
+}
+
 test_bridge_restart_units() {
   local out d=$RAVEN_HOME/data
   out=$(load_libs; bridge_restart_units "$SYSTEMD_DIR" "$d" "$ME" 2>&1)
@@ -1092,6 +1116,7 @@ t check_not_installed test_check_not_installed
 t port_timeout        test_port_timeout
 t letsencrypt_ui      test_letsencrypt_ui
 t unencrypted_key     test_unencrypted_key_refresh
+t federate_cert_eku  test_federate_cert_server_use
 t host_change         test_host_change
 t resolve_host        test_resolve_host
 t firewall_failure    test_firewall_failure
