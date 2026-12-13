@@ -6,7 +6,9 @@
 # database password, the certificates without a running hub, snap Docker,
 # --check needing running containers; and for the .deb: the Java dependency
 # on Debian 13, MongoDB on arm64, the database login check, the unit written
-# despite a SysV-generated one, mongod enabled, and a dead hub restarted.
+# despite a SysV-generated one, mongod enabled, and a dead hub restarted; and
+# for the .rpm on Rocky: MongoDB's yum repository and pinned key, Java, dnf,
+# upgrades and downgrades, the package's own unit, SELinux, no AVX.
 #
 # Same approach as tests/fedhub-unit.sh: every system command is a stub on
 # PATH and every path points into a temporary directory; no root, Docker,
@@ -38,7 +40,7 @@ new_env() {
   export FEDHUB_ROOT=$T/opt/tak/federation-hub FEDHUB_TAK_USER=$ME FEDHUB_ROOT_OWNER=$ME
   export FEDHUB_DOCKER_BASE=$T/opt/fedhub-docker FEDHUB_DOCKER_DB_DIR=$T/var/lib/fedhub-docker-mongodb
   export SYSTEMD_DIR=$T/systemd SYSTEMD_LIB_DIRS=$T/systemd-lib MONGOD_CONF=$T/etc/mongod.conf
-  export APT_SOURCES_DIR=$T/etc/apt KEYRING_DIR=$T/keyrings YUM_REPOS_DIR=$T/etc/yum.repos.d
+  export APT_SOURCES_DIR=$T/etc/apt KEYRING_DIR=$T/keyrings YUM_REPOS_DIR=$T/etc/yum.repos.d RPM_GPG_DIR=$T/rpm-gpg
   export FEDHUB_MONGOD_BIN=fake-mongod FEDHUB_MONGOSH_BIN=fake-mongosh FEDHUB_WAIT_SECS=4 FEDHUB_MONGO_WAIT_SECS=2 FEDHUB_MONGO_SETTLE_SECS=0
   export FEDHUB_TTY=$T/no-tty FEDHUB_ARCH=amd64
   unset RAVEN_FEDHUB_NEW_DATABASE RAVEN_FEDHUB_ENGINE RAVEN_FEDHUB_IMAGES RAVEN_OFFLINE_INSTALL
@@ -56,9 +58,11 @@ new_env() {
   make_raven
   cd "$T" || exit 1
 }
-set_os() {  # set_os ID CODENAME [ID_LIKE]
+set_os() {  # set_os ID CODENAME [ID_LIKE [VERSION_ID]]
   printf 'ID=%s\nVERSION_CODENAME=%s\nID_LIKE="%s"\n' "$1" "$2" "${3:-}" > "$OS_RELEASE"
+  [ -z "${4:-}" ] || printf 'VERSION_ID="%s"\n' "$4" >> "$OS_RELEASE"
 }
+set_rocky() { set_os rocky "" "rhel centos fedora" "${1:-9.5}"; }
 
 set_cpu() {  # set_cpu avx|no-avx
   export FH_CPUINFO=$T/cpuinfo FH_KERNEL_RELEASE=6.8.0-50-generic FH_VERSION_SIGNATURE=$T/no-version-signature
@@ -140,6 +144,14 @@ make_deb() {  # make_deb DIR VERSION -> path
   mkdir -p "$1"
   printf 'fake deb\n' > "$1/takserver-fed-hub_${2}_all.deb"
   printf '%s' "$1/takserver-fed-hub_${2}_all.deb"
+}
+# A stand-in for TAK.gov's rpm: the rpm lead's magic, then the header fields
+# the rpm stub answers (NAME, VERSION, RELEASE).
+make_rpm() {  # make_rpm DIR VERSION-RELEASE [NAME] -> path
+  local v=${2%%-*} r=${2#*-}
+  mkdir -p "$1"
+  printf '\xed\xab\xee\xdb\nNAME=%s\nVERSION=%s\nRELEASE=%s\n' "${3:-takserver-fed-hub}" "$v" "$r" > "$1/takserver-fed-hub-$2.noarch.rpm"
+  printf '%s' "$1/takserver-fed-hub-$2.noarch.rpm"
 }
 make_zip() {  # make_zip PATH VERSION  (FH_TEST_MONGO: the MongoDB it brings)
   local src=$T/zipsrc/fedhub-docker-$2
@@ -256,7 +268,10 @@ exit 1
 EOF
   cat > "$S/java" <<'EOF'
 #!/bin/bash
-if [ "$1" = -version ]; then echo 'openjdk version "17.0.9" 2023-10-17' >&2; exit 0; fi
+if [ "$1" = -version ]; then
+  [ -e "$ST/no-java" ] && { echo 'openjdk version "11.0.2" 2019-01-15' >&2; exit 0; }
+  echo 'openjdk version "17.0.9" 2023-10-17' >&2; exit 0
+fi
 echo "java $*" >> "$L/calls"
 printf 'users:\n- username: "fedhub-admin"\n' > "${FH_AUTH_HOME:-$FEDHUB_ROOT}/authorized_users.yml"
 EOF
@@ -294,6 +309,57 @@ case " $* " in
 esac
 while [ "$#" -gt 0 ]; do [ "$1" = -o ] && { echo gpg > "$2"; }; shift; done
 EOF
+  # rpm: -qp reads the stand-in made by make_rpm; -q answers $ST/rpm-version.
+  cat > "$S/rpm" <<'EOF'
+#!/bin/bash
+echo "rpm $*" >> "$L/rpm"
+case "$1" in
+  -qp) f=${!#}
+       [ "$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n')" = edabeedb ] || { echo "error: $f: not an rpm package" >&2; exit 1; }
+       echo "warning: $f: Header V4 RSA/SHA256 Signature, key ID deadbeef: NOKEY" >&2
+       tag=${3#%\{}; tag=${tag%\}}
+       sed -n "s/^$tag=//p" "$f" | tr -d '\n'; exit 0 ;;
+  -q)  [ -s "$ST/rpm-version" ] && { tr -d '\n' < "$ST/rpm-version"; exit 0; }
+       echo "package ${!#} is not installed"; exit 1 ;;
+esac
+exit 0
+EOF
+  # dnf: a local rpm unpacks the tree (first install) and, like the package's
+  # %post on RHEL, writes the unsupervised federation-hub.service every time;
+  # $ST/dnf-noop: it changes nothing (as with an older file). mongodb-org
+  # brings the newest MongoDB among the repo files (or $ST/mongod-version).
+  cat > "$S/dnf" <<'EOF'
+#!/bin/bash
+echo "dnf $*" >> "$L/dnf"
+for a in "$@"; do
+  case "$a" in
+    /*.rpm)
+      [ -e "$ST/dnf-noop" ] && continue
+      . "$T/fixture.sh"
+      if [ -d "$FEDHUB_ROOT/configs" ]; then
+        printf '#!/bin/bash\nexport JDK_JAVA_OPTIONS="-DIGNITE_UPDATE_NOTIFIER=false"\n' > "$FEDHUB_ROOT/scripts/federation-hub-ui.sh"
+      else
+        make_fh_tree "$FEDHUB_ROOT"
+      fi
+      printf '%s-%s' "$(sed -n 's/^VERSION=//p' "$a")" "$(sed -n 's/^RELEASE=//p' "$a")" > "$ST/rpm-version"
+      printf '[Unit]\nDescription=Federation Hub Service\nAfter=network.target\n\n[Service]\nType=simple\nWorkingDirectory=/opt/tak/federation-hub/scripts\n\nExecStart=/bin/bash -c "./federation-hub-policy.sh & ./federation-hub-plugin-manager.sh & ./federation-hub-ui.sh & ./federation-hub-broker.sh"\nRemainAfterExit=yes\nUser=tak\nGroup=tak\nStandardOutput=null\nStandardError=null\n\n[Install]\nWantedBy=multi-user.target\n' > "$SYSTEMD_DIR/federation-hub.service"
+      rm -f "$ST/active/federation-hub" ;;   # the package's preinst stops the hub
+    mongodb-org)
+      [ -e "$ST/mongo-install-fails" ] && exit 1
+      v=$(cat "$ST/mongod-version" 2>/dev/null || ls "$YUM_REPOS_DIR" 2>/dev/null | sed -n 's/^mongodb-org-\(.*\)\.repo$/\1/p' | sort -V | tail -n 1)
+      printf '#!/bin/sh\n[ "$1" = --version ] && echo "db version v%s.4"\nexit 0\n' "$v" > "$S/fake-mongod"; chmod +x "$S/fake-mongod" ;;
+    mongodb-mongosh) cp "$T/mongosh-stub" "$S/fake-mongosh" ;;
+    java-17-openjdk-headless) rm -f "$ST/no-java" ;;
+  esac
+done
+exit 0
+EOF
+  # SELinux: off unless $ST/selinux; the policy labels nothing mongod_var_lib_t
+  # until semanage adds a rule ($ST/fc-rule).
+  printf '#!/bin/bash\n[ -e "$ST/selinux" ]\n' > "$S/selinuxenabled"
+  printf '#!/bin/bash\n[ -e "$ST/fc-rule" ] && echo system_u:object_r:mongod_var_lib_t:s0 || echo system_u:object_r:var_lib_t:s0\n' > "$S/matchpathcon"
+  printf '#!/bin/bash\necho "semanage $*" >> "$L/selinux"\n[ -e "$ST/no-semanage" ] && exit 1\ntouch "$ST/fc-rule"\n' > "$S/semanage"
+  printf '#!/bin/bash\necho "restorecon $*" >> "$L/selinux"\n' > "$S/restorecon"
   printf '#!/bin/bash\n[ "$1" = status ] && echo "Status: inactive"\nexit 0\n' > "$S/ufw"
   printf '#!/bin/bash\nexit 252\n' > "$S/firewall-cmd"
   # docker: state in $ST/docker; a container file holds true/false (running).
@@ -368,7 +434,7 @@ lacks() { ! grep -qF -- "$1" <<< "$OUT"; }
 yget()  { sed -nE "s/^$2: *\"?([^\"]*)\"?\$/\\1/p" "$1" | head -n 1; }
 load_libs() {
   # shellcheck disable=SC1091
-  . "$REPO/lib/common.sh"; . "$REPO/lib/fedhub.sh"; . "$REPO/lib/fedhub_deb.sh"; . "$REPO/lib/fedhub_docker.sh"
+  . "$REPO/lib/common.sh"; . "$REPO/lib/fedhub.sh"; . "$REPO/lib/fedhub_deb.sh"; . "$REPO/lib/fedhub_docker.sh"; . "$REPO/lib/fedhub_rpm.sh"
 }
 t() {  # t NAME FUNCTION
   CUR=$1
@@ -874,7 +940,160 @@ test_deb_no_avx_wrong_password() {
 
 test_repair_unit_needs_deb() {
   run_fh --repair-unit; expect_rc 1 "--repair-unit with no .deb install"
-  check "  ... says it is for .deb installs" has "for .deb installs"
+  check "  ... says it is for .deb and .rpm installs" has "for .deb and .rpm installs"
+}
+
+# ---- .rpm (Rocky / Alma / RHEL) ------------------------------------------------------------
+RPMV=5.8-RELEASE104
+rpm_install() {  # rpm_install [VERSION [args]]
+  local v=${1:-$RPMV}; shift 2>/dev/null || true
+  RPM=$(make_rpm "$T/rel dir" "$v")
+  run_fh --artifact "$RPM" --host fh.example.test "$@"
+}
+
+test_rpm_e2e() {
+  set_rocky; touch "$ST/no-java"
+  # firewalld on, 9100-9102 closed.
+  printf '#!/bin/bash\necho "firewall-cmd $*" >> "$L/firewall"\ncase "$*" in --state) exit 0 ;; *--query-port*) exit 1 ;; esac\nexit 0\n' > "$S/firewall-cmd"
+  rpm_install; expect_rc 0 "rpm install on Rocky 9"
+  local repo=$YUM_REPOS_DIR/mongodb-org-8.0.repo key=$T/rpm-gpg/RPM-GPG-KEY-mongodb-server-8.0 u=$SYSTEMD_DIR/federation-hub.service
+  check "MongoDB 8.0 yum repo for redhat/9 x86_64" grep -qx 'baseurl=https://repo.mongodb.org/yum/redhat/9/mongodb-org/8.0/x86_64/' "$repo"
+  check "  ... checked against the local, pinned key only" bash -c 'grep -qx "gpgcheck=1" "$1" && grep -qx "gpgkey=file://$2" "$1" && ! grep -q "gpgkey=http" "$1"' _ "$repo" "$key"
+  check "  ... the key from pgp.mongodb.com/server-8.0.asc" bash -c 'grep -q "https://pgp.mongodb.com/server-8.0.asc" "$1" && [ -s "$2" ]' _ "$L/calls" "$key"
+  check "dnf: java-17-openjdk-headless, mongodb-org, then the rpm (one absolute argument)" bash -c 'j=$(grep -n "install -y -q java-17-openjdk-headless$" "$1" | cut -d: -f1); m=$(grep -n "install -y -q mongodb-org$" "$1" | cut -d: -f1); r=$(grep -nF "install -y -q $2" "$1" | cut -d: -f1); [ -n "$j" ] && [ -n "$m" ] && [ -n "$r" ] && [ "$m" -lt "$r" ]' _ "$L/dnf" "$RPM"
+  check "no apt or dpkg" bash -c '[ ! -e "$1/apt" ]' _ "$L"
+  check "configure.sh ran (database user)" grep -qx configure "$L/calls"
+  check "the package's unsupervised unit replaced: Restart=on-failure, waits for mongod" bash -c 'grep -qx "Restart=on-failure" "$1" && grep -qx "Requires=mongod.service" "$1" && ! grep -q RemainAfterExit "$1"' _ "$u"
+  check "  ... its unit kept as a backup" bash -c 'grep -q RemainAfterExit "$1".bak-*' _ "$u"
+  check "UI port fix" grep -q 'Dserver.port=9105' "$FEDHUB_ROOT/scripts/federation-hub-ui.sh"
+  check "hub started" test -e "$ST/active/federation-hub"
+  check "firewalld opened 9100-9102/tcp" grep -q -- '--permanent --add-port=9100-9102/tcp' "$L/firewall"
+  check "answers: MODE=rpm, VERSION" bash -c 'grep -qx RAVEN_FEDHUB_MODE=rpm "$1" && grep -qx "RAVEN_FEDHUB_VERSION=$2" "$1"' _ "$RAVEN_HOME/.install-answers" "$RPMV"
+  check "summary: Mode rpm" has "Mode:            rpm (version $RPMV)"
+  run_fh --check; expect_rc 0 "--check"
+  check "  ... installed (rpm $RPMV), Raven connected" has "Federation Hub: installed (rpm $RPMV), Raven connected"
+  check "  ... no old-unit note" lacks "does not restart"
+  : > "$L/dnf"
+  run_fh; expect_rc 0 "re-run without --artifact"
+  check "  ... nothing fixed, dnf not called" bash -c '! grep -q "fixed:" <<< "$1" && [ ! -s "$2" ]' _ "$OUT" "$L/dnf"
+  # Without the answers file (an older updater installed it): found by rpm -q.
+  sed -i '/^RAVEN_FEDHUB_MODE=/d' "$RAVEN_HOME/.install-answers"
+  run_fh --check; check "--check without RAVEN_FEDHUB_MODE: detected as rpm" has "installed (rpm $RPMV)"
+}
+
+test_rpm_aarch64() {
+  set_rocky 9.4; export FEDHUB_ARCH=arm64
+  rpm_install; expect_rc 0 "aarch64 Rocky"
+  check "aarch64 repository" grep -qx 'baseurl=https://repo.mongodb.org/yum/redhat/9/mongodb-org/8.0/aarch64/' "$YUM_REPOS_DIR/mongodb-org-8.0.repo"
+}
+
+test_rpm_ppc64le() {
+  set_rocky; export FEDHUB_ARCH=ppc64le
+  rpm_install; expect_rc 1 "ppc64le: stops"
+  check "  ... x86_64 and aarch64 only" has "x86_64 and aarch64 only"
+  check "  ... before any repository or package" bash -c '[ ! -e "$1/mongodb-org-8.0.repo" ] && ! grep -qs "install" "$2"' _ "$YUM_REPOS_DIR" "$L/dnf"
+}
+
+test_rpm_bad_key() {
+  set_rocky; touch "$ST/bad-mongo-key"
+  rpm_install; expect_rc 1 "MongoDB key not the pinned one: stops"
+  check "  ... says so" has "not the one expected"
+  check "  ... no repository, no key, no mongodb-org" bash -c '[ ! -e "$1/mongodb-org-8.0.repo" ] && [ ! -e "$2" ] && ! grep -qs mongodb-org "$3"' _ "$YUM_REPOS_DIR" "$T/rpm-gpg" "$L/dnf"
+}
+
+test_rpm_upgrade() {
+  set_rocky
+  rpm_install 5.8-RELEASE92; expect_rc 0 "install RELEASE92"
+  local u=$SYSTEMD_DIR/federation-hub.service
+  : > "$L/restarts"
+  # A newer rpm in Downloads alone is not applied (same as the .deb): --artifact is.
+  make_rpm "$HOME/Downloads" "$RPMV" >/dev/null
+  : > "$L/dnf"; run_fh; expect_rc 0 "newer rpm in Downloads, no --artifact"
+  check "  ... not installed (upgrades take --artifact)" test ! -s "$L/dnf"
+  rpm_install "$RPMV"; expect_rc 0 "--artifact RELEASE104: upgrade"
+  check "  ... dnf installed it over the old one" grep -qF "install -y -q $RPM" "$L/dnf"
+  check "  ... reported with the old version" has "installed takserver-fed-hub $RPMV (was 5.8-RELEASE92)"
+  check "  ... the package's unit (written again by the upgrade) replaced again" bash -c 'grep -qx "Restart=on-failure" "$1" && ! grep -q RemainAfterExit "$1"' _ "$u"
+  check "  ... UI port fix applied to the new script" grep -q 'Dserver.port=9105' "$FEDHUB_ROOT/scripts/federation-hub-ui.sh"
+  check "  ... hub started again (the package stopped it)" test -e "$ST/active/federation-hub"
+  check "  ... answers: new version" grep -qx "RAVEN_FEDHUB_VERSION=$RPMV" "$RAVEN_HOME/.install-answers"
+  check "  ... certificates kept (no new CA)" test "$(grep -c makeRootCa "$L/calls")" = 1
+  run_fh --check; check "--check: new version" has "installed (rpm $RPMV)"
+  : > "$L/dnf"
+  rpm_install 5.8-RELEASE92; expect_rc 1 "older rpm: refused"
+  check "  ... names dnf downgrade" has "sudo dnf downgrade"
+  check "  ... dnf not run" bash -c '! grep -q "install" "$1"' _ "$L/dnf"
+  check "  ... still the new version" test "$(cat "$ST/rpm-version")" = "$RPMV"
+  touch "$ST/dnf-noop"
+  rpm_install 5.8-RELEASE200; expect_rc 1 "dnf installs nothing: stops"
+  check "  ... says dnf did not install it" has "dnf did not install takserver-fed-hub 5.8-RELEASE200"
+}
+
+test_rpm_not_fedhub() {
+  set_rocky
+  local f; f=$(make_rpm "$T/x" 1.0-1 takserver)
+  run_fh --artifact "$f" --host fh.example.test; expect_rc 1 "an rpm that is not takserver-fed-hub"
+  check "  ... refused by its package name" has "not a Federation Hub .deb, .rpm or Docker release zip"
+}
+
+test_rpm_repair_unit() {
+  set_rocky
+  rpm_install; expect_rc 0 "install"
+  write_old_unit
+  run_fh --check; check "--check notes the old unit on an rpm hub" has "does not restart Federation Hub if it dies"
+  run_fh --repair-unit; expect_rc 0 "--repair-unit on an rpm hub"
+  check "  ... Restart=on-failure" grep -qx "Restart=on-failure" "$SYSTEMD_DIR/federation-hub.service"
+}
+
+test_rpm_selinux() {
+  set_rocky; touch "$ST/selinux"
+  mkdir -p "$FEDHUB_MONGO_DATA"
+  rpm_install; expect_rc 0 "install with SELinux enforcing"
+  check "persistent mongod_var_lib_t rule for the database folder" grep -qF "semanage fcontext -a -t mongod_var_lib_t $FEDHUB_MONGO_DATA(/.*)?" "$L/selinux"
+  check "  ... then restorecon on it" grep -qx "restorecon -R $FEDHUB_MONGO_DATA" "$L/selinux"
+  check "restorecon on the unit and the repo file" bash -c 'grep -qx "restorecon -R $1/federation-hub.service" "$3" && grep -qx "restorecon -R $2/mongodb-org-8.0.repo" "$3"' _ "$SYSTEMD_DIR" "$YUM_REPOS_DIR" "$L/selinux"
+  : > "$L/selinux"
+  run_fh; expect_rc 0 "re-run"; check "  ... no second rule" bash -c '! grep -q "semanage.*mongod_var_lib_t" "$1"' _ "$L/selinux"
+  rm "$ST/fc-rule"; touch "$ST/no-semanage"; : > "$L/selinux"
+  run_fh; expect_rc 0 "no semanage: warns, carries on"
+  check "  ... says so" has "could not add a rule labelling"
+  check "  ... and does not restorecon the folder (would undo configure.sh's chcon)" bash -c '! grep -qx "restorecon -R $1" "$2"' _ "$FEDHUB_MONGO_DATA" "$L/selinux"
+}
+
+test_rpm_no_avx() {
+  set_rocky; set_cpu no-avx; use_podman
+  rpm_install; expect_rc 0 "no AVX, rpm hub: installs"
+  local b=$FEDHUB_ROOT/configs/federation-hub-broker.yml
+  check "  ... no mongodb-org, no MongoDB repository" bash -c '! grep -q mongodb-org "$1" && [ ! -e "$2/mongodb-org-8.0.repo" ]' _ "$L/dnf" "$YUM_REPOS_DIR"
+  check "  ... MongoDB 4.4 in podman on 127.0.0.1" grep -q -- "--network host --name fedhub-mongodb .*mongod --auth --quiet --bind_ip 127.0.0.1 --port 27117" "$L/podman"
+  check "  ... the hub pointed at it" test "$(yget "$b" dbHost):$(yget "$b" dbPort)" = 127.0.0.1:27117
+  check "  ... the unit waits for it" grep -q "^Wants=fedhub-mongodb.service" "$SYSTEMD_DIR/federation-hub.service"
+}
+
+test_rpm_old_database() {
+  set_rocky
+  mkdir -p "$FEDHUB_MONGO_DATA"; touch "$FEDHUB_MONGO_DATA/WiredTiger"; echo 7.0 > "$FEDHUB_MONGO_DATA/.c4raven-mongodb-version"
+  mkdir -p "$YUM_REPOS_DIR"
+  printf '[mongodb-org-6.0]\nname=MongoDB Repository\nbaseurl=https://repo.mongodb.org/yum/redhat/$releasever/mongodb-org/6.0/x86_64/\ngpgcheck=1\nenabled=1\n' > "$YUM_REPOS_DIR/mongodb-org.repo"
+  rpm_install; expect_rc 1 "database from 7.0 and TAK's 6.0 repo file in yum.repos.d: stops"
+  check "  ... names the other repository" has "$YUM_REPOS_DIR/mongodb-org.repo is another MongoDB repository"
+  check "  ... nothing installed" bash -c '! grep -qs "mongodb-org$" "$1"' _ "$L/dnf"
+  sed -i 's/^enabled=1/enabled=0/' "$YUM_REPOS_DIR/mongodb-org.repo"
+  rpm_install; expect_rc 0 "that repo disabled: installs"
+  check "  ... MongoDB 7.0, the database's, from redhat/9" grep -qx 'baseurl=https://repo.mongodb.org/yum/redhat/9/mongodb-org/7.0/x86_64/' "$YUM_REPOS_DIR/mongodb-org-7.0.repo"
+  check "  ... checked for redhat/9 7.0 on repo.mongodb.org" grep -q "repo.mongodb.org/yum/redhat/9/mongodb-org/7.0/x86_64/repodata/repomd.xml" "$L/calls"
+}
+
+test_rpm_on_docker_hub() {
+  # A Docker-release hub on Rocky keeps working; an rpm doesn't replace it.
+  set_rocky; use_podman
+  docker_install "$V2"; expect_rc 0 "Docker release on Rocky"
+  make_rpm "$HOME/Downloads" "$RPMV" >/dev/null
+  run_fh; expect_rc 0 "re-run with an rpm in Downloads: the docker hub, untouched"
+  check "  ... no dnf install of the rpm" bash -c '! grep -qs "\.rpm" "$1"' _ "$L/dnf"
+  run_fh --check; check "  ... --check: docker" has "installed (docker $V2)"
+  rpm_install; expect_rc 1 "--artifact rpm over a docker hub: refused"
+  check "  ... names the docker install" has "already installed here as the docker release"
 }
 
 t docker_other_version   test_docker_other_version_refused
@@ -913,6 +1132,17 @@ t deb_dead_hub           test_deb_dead_hub_restarted
 t deb_old_unit           test_deb_old_unit_upgraded
 t deb_custom_unit        test_deb_custom_unit_kept
 t repair_unit_no_deb     test_repair_unit_needs_deb
+t rpm_e2e                test_rpm_e2e
+t rpm_aarch64            test_rpm_aarch64
+t rpm_ppc64le            test_rpm_ppc64le
+t rpm_bad_key            test_rpm_bad_key
+t rpm_upgrade            test_rpm_upgrade
+t rpm_not_fedhub         test_rpm_not_fedhub
+t rpm_repair_unit        test_rpm_repair_unit
+t rpm_selinux            test_rpm_selinux
+t rpm_no_avx             test_rpm_no_avx
+t rpm_old_database       test_rpm_old_database
+t rpm_on_docker_hub      test_rpm_on_docker_hub
 
 echo
 pass=$(grep -c '^PASS' "$RESULTS"); fail=$(grep -c '^FAIL' "$RESULTS")

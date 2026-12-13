@@ -1,6 +1,10 @@
 # Federation Hub from TAK.gov's takserver-fed-hub_<ver>_all.deb (Debian and
 # Ubuntu): MongoDB, Java, the package, Mongo auth, the systemd unit, and the
 # UI port fix. The generalised form of ~/federation-hub-setup/0[1-4]-*.sh.
+# The .rpm (lib/fedhub_rpm.sh) installs the same files, so everything here
+# that is not about apt/dpkg serves it too: MongoDB's version and login, the
+# kernel and CPU checks, the unit, the UI port fix, authorising the admin and
+# starting the hub.
 # Sourced by install-fedhub.sh after lib/common.sh and lib/fedhub.sh.
 # shellcheck shell=bash
 # shellcheck disable=SC2034,SC2015  # FH_* state is shared with fedhub.sh; A && B || die is intended
@@ -17,14 +21,22 @@ fh_deb_installed_version() {
 # release. MongoDB publishes 7.0 for jammy and bookworm, and only 8.0 for
 # noble; newer or unknown Ubuntu releases get noble's packages, unknown
 # Debian releases bookworm's.
+# On Rocky/Alma/RHEL the same shape names MongoDB's yum repository:
+# "8.0<TAB>redhat 9/mongodb-org/8.0 x86_64" is
+# https://repo.mongodb.org/yum/redhat/9/mongodb-org/8.0/x86_64/. 8.0 is
+# published for RHEL 8 and 9, x86_64 and aarch64; other releases get 9's.
 # shellcheck disable=SC1090  # OS_RELEASE is a path chosen at run time
 fh_mongo_repo() {
-  local id codename like ubuntu_cn
+  local id codename like ubuntu_cn vid
   id=$(. "$OS_RELEASE" 2>/dev/null; printf '%s' "${ID:-}")
   like=$(. "$OS_RELEASE" 2>/dev/null; printf '%s' "${ID_LIKE:-}")
   codename=$(. "$OS_RELEASE" 2>/dev/null; printf '%s' "${VERSION_CODENAME:-}")
   ubuntu_cn=$(. "$OS_RELEASE" 2>/dev/null; printf '%s' "${UBUNTU_CODENAME:-}")
-  if [ "$id" = ubuntu ] || { [ "$id" != debian ] && [ -n "$ubuntu_cn" ]; } || case " $like " in *" ubuntu "*) true ;; *) false ;; esac; then
+  if case " $id $like " in *" rhel "*|*" fedora "*|*" centos "*|*" rocky "*|*" almalinux "*) true ;; *) false ;; esac; then
+    vid=$(. "$OS_RELEASE" 2>/dev/null; printf '%s' "${VERSION_ID:-}")
+    case "${vid%%.*}" in 8) vid=8 ;; *) vid=9 ;; esac
+    printf '8.0\tredhat %s/mongodb-org/8.0 %s' "$vid" "$(fh_rpm_arch)"
+  elif [ "$id" = ubuntu ] || { [ "$id" != debian ] && [ -n "$ubuntu_cn" ]; } || case " $like " in *" ubuntu "*) true ;; *) false ;; esac; then
     [ "$id" = ubuntu ] || codename=${ubuntu_cn:-$codename}
     case "$codename" in
       jammy) printf '7.0\tubuntu jammy/mongodb-org/7.0 multiverse' ;;
@@ -46,6 +58,11 @@ fh_java_major() {
 FEDHUB_MONGOSH_BIN="${FEDHUB_MONGOSH_BIN:-mongosh}"
 FEDHUB_MONGO_WAIT_SECS="${FEDHUB_MONGO_WAIT_SECS:-60}"
 
+# rpm's name for the same architecture (x86_64, aarch64, ...).
+fh_rpm_arch() {
+  case "$(fh_deb_arch)" in amd64) echo x86_64 ;; arm64) echo aarch64 ;; *) fh_deb_arch ;; esac
+}
+
 # dpkg's architecture name (amd64, arm64, ...); FEDHUB_ARCH overrides it.
 fh_deb_arch() {
   local a=${FEDHUB_ARCH:-}
@@ -63,17 +80,19 @@ fh_mongo_cpu_note() {
   esac
 }
 
-# Can MongoDB's apt repository serve this machine? Its Debian packages are
-# amd64-only; its Ubuntu ones are amd64 and arm64.
+# Can MongoDB's apt (or yum) repository serve this machine? Its Debian
+# packages are amd64-only; its Ubuntu and RHEL ones are amd64 and arm64.
 fh_deb_mongo_arch_ok() {
   local repo suite arch
   repo=$(fh_mongo_repo); suite=${repo#*$'\t'}; arch=$(fh_deb_arch)
   case "$suite:$arch" in
-    debian*:amd64|ubuntu*:amd64|ubuntu*:arm64) return 0 ;;
+    debian*:amd64|ubuntu*:amd64|ubuntu*:arm64|redhat*:amd64|redhat*:arm64) return 0 ;;
+    redhat*:*)
+      die "MongoDB publishes its Rocky/Alma/RHEL packages for x86_64 and aarch64 only; this machine is $(fh_rpm_arch), so the .rpm install has no database to use here." ;;
     debian*:*)
       die "MongoDB publishes its Debian packages for amd64 only, and this is $arch Debian, so the .deb install has no database to use here. Use an amd64 machine, or Ubuntu 22.04/24.04 on arm64 (MongoDB's Ubuntu packages include arm64; $(FEDHUB_ARCH=arm64 fh_mongo_cpu_note))." ;;
     *)
-      die "MongoDB publishes packages for amd64 and arm64 only; this machine is $arch, so the .deb install has no database to use here." ;;
+      die "MongoDB publishes packages for amd64 and arm64 only; this machine is $arch, so the package install has no database to use here." ;;
   esac
 }
 
@@ -217,6 +236,7 @@ fh_deb_preflight() {
 FH_MONGO_REPO=""
 FH_MONGO_KEEP=""
 FEDHUB_MONGO_REPO_URL="${FEDHUB_MONGO_REPO_URL:-https://repo.mongodb.org/apt}"
+FEDHUB_MONGO_YUM_URL="${FEDHUB_MONGO_YUM_URL:-https://repo.mongodb.org/yum}"
 
 # fh_deb_mongod_log -- mongod's log file (systemLog.path in MONGOD_CONF).
 fh_deb_mongod_log() {
@@ -232,10 +252,15 @@ fh_mongo_repo_for() {
   printf '%s\t%s' "$1" "${suite/\/mongodb-org\/$ver /\/mongodb-org\/$1 }"
 }
 
-# fh_mongo_repo_published LINE -- 0 if MongoDB's apt repository has that suite.
+# fh_mongo_repo_published LINE -- 0 if MongoDB's apt (or yum) repository has
+# that suite.
 fh_mongo_repo_published() {
   local suite=${1#*$'\t'} dist path
   dist=${suite%% *}; path=${suite#* }; path=${path%% *}
+  if [ "$dist" = redhat ]; then
+    curl -fsSL -o /dev/null --max-time 30 "$FEDHUB_MONGO_YUM_URL/redhat/$path/${suite##* }/repodata/repomd.xml" 2>/dev/null
+    return
+  fi
   curl -fsSL -o /dev/null --max-time 30 "$FEDHUB_MONGO_REPO_URL/$dist/dists/$path/Release" 2>/dev/null
 }
 
@@ -280,7 +305,7 @@ fh_deb_mongo_version_guard() {
     warn "MongoDB $new opens the MongoDB $have database with featureCompatibilityVersion $have. Once the hub works, raise it so the next upgrade can open it too: mongosh --eval 'db.adminCommand({setFeatureCompatibilityVersion: \"$new\", confirm: true})' (as the database admin). If mongod won't start, its featureCompatibilityVersion is older than $have: the data is left as it was."
     return 0
   fi
-  die "MongoDB is not installed, but $dir holds a database made by MongoDB $have, and MongoDB publishes no $have packages for this system (it would get $new, which can't open it), so nothing was changed. Install MongoDB $have yourself and re-run, or move to MongoDB $new on a machine that still has $have (one major version at a time). To start with an empty database instead (Federation Hub only keeps the last few days of mission updates there), move that folder aside (sudo mv $dir $dir.old), create an empty one owned by mongodb, and re-run."
+  die "MongoDB is not installed, but $dir holds a database made by MongoDB $have, and MongoDB publishes no $have packages for this system (it would get $new, which can't open it), so nothing was changed. Install MongoDB $have yourself and re-run, or move to MongoDB $new on a machine that still has $have (one major version at a time). To start with an empty database instead (Federation Hub only keeps the last few days of mission updates there), move that folder aside (sudo mv $dir $dir.old), create an empty one owned by MongoDB's user (mongodb; mongod on Rocky/Alma/RHEL), and re-run."
 }
 
 # fh_deb_mongod_up -- 0 if mongod is running and answers a ping. Right after
@@ -449,6 +474,12 @@ fh_deb_mongod() {
     fi
     fixed "installed MongoDB ${got:-$ver}"
   fi
+  fh_deb_mongod_start
+}
+
+# fh_deb_mongod_start -- the installed mongod running and enabled (both
+# packages ship mongod.service), its kernel drop-in, and the database's note.
+fh_deb_mongod_start() {
   fh_deb_mongo_kernel_dropin
   if [ "$HAS_SYSTEMD" = 1 ]; then
     if unit_active mongod; then
@@ -505,7 +536,7 @@ fh_deb_mongosh() {
   command -v "$FEDHUB_MONGOSH_BIN" >/dev/null 2>&1 && return 0
   pkg_install mongodb-mongosh || true
   command -v "$FEDHUB_MONGOSH_BIN" >/dev/null 2>&1 \
-    || die "mongosh is not installed, and configure.sh needs it to create the database user (it comes with MongoDB's apt repository as mongodb-mongosh): sudo apt-get install mongodb-mongosh, then re-run."
+    || die "mongosh is not installed, and configure.sh needs it to create the database user (it comes with MongoDB's $PKG_MGR repository as mongodb-mongosh): sudo $([ "$PKG_MGR" = apt ] && echo apt-get || echo dnf) install mongodb-mongosh, then re-run."
   fixed "installed mongosh"
 }
 
@@ -645,7 +676,9 @@ fh_deb_real_unit() {
   as_root test -f "$frag"
 }
 
-# The .deb's postinst only registers the service on RHEL; write the unit from
+# The package's postinst only registers the service on RHEL (the .rpm's
+# writes the unsupervised unit described below, on every install and
+# upgrade, and so it is upgraded again each time); write the unit from
 # 04-finish-and-start.sh when there is none. Unlike that one, it is
 # supervised: bash waits for the FIRST of the four parts to exit (wait -n)
 # and then fails, so systemd stops the other three and restarts all four
@@ -803,6 +836,11 @@ fh_deb_install() {
 fh_deb_installed() {
   fh_set_context deb
   [ -n "$(fh_deb_installed_version)" ] || as_root test -f "$FEDHUB_ROOT/jars/federation-hub-broker.jar" || return 1
+  fh_native_ready
+}
+
+# fh_native_ready -- the rest of "installed" for either package (context set).
+fh_native_ready() {
   fh_deb_real_unit || return 1
   as_root test -s "$FH_FILES/ca.pem" && as_root test -s "$FH_FILES/$FEDHUB_ADMIN_CN.pem" && fh_admin_authorized
 }

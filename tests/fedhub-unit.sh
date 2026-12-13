@@ -31,7 +31,7 @@ new_env() {
   export FEDHUB_ROOT=$T/opt/tak/federation-hub FEDHUB_TAK_USER=$ME FEDHUB_ROOT_OWNER=$ME
   export FEDHUB_DOCKER_BASE=$T/opt/fedhub-docker FEDHUB_DOCKER_DB_DIR=$T/var/lib/fedhub-docker-mongodb
   export SYSTEMD_DIR=$T/systemd SYSTEMD_LIB_DIRS=$T/systemd-lib MONGOD_CONF=$T/etc/mongod.conf
-  export APT_SOURCES_DIR=$T/etc/apt KEYRING_DIR=$T/keyrings YUM_REPOS_DIR=$T/etc/yum.repos.d
+  export APT_SOURCES_DIR=$T/etc/apt KEYRING_DIR=$T/keyrings YUM_REPOS_DIR=$T/etc/yum.repos.d RPM_GPG_DIR=$T/rpm-gpg
   export FEDHUB_MONGOD_BIN=fake-mongod FEDHUB_WAIT_SECS=4 FEDHUB_MONGO_SETTLE_SECS=0 FEDHUB_TTY=$T/no-tty
   export RAVEN_USER=$ME RAVEN_HOME=$T/raven RAVEN_ASSUME_SYSTEMD=1 NO_COLOR=1 RETRY_ATTEMPTS=1
   export OS_RELEASE=$T/os-release RAVEN_FIREWALL_RECORD=$T/fw-record FEDHUB_MONGOD_LOG=$T/var/log/mongod.log
@@ -141,6 +141,14 @@ make_deb() {  # make_deb DIR VERSION -> path
   printf 'fake deb\n' > "$1/takserver-fed-hub_${2}_all.deb"
   printf '%s' "$1/takserver-fed-hub_${2}_all.deb"
 }
+# A stand-in for TAK.gov's rpm: the rpm lead's magic, then the header fields
+# the rpm stub answers.
+make_rpm() {  # make_rpm DIR VERSION-RELEASE [NAME [FILE NAME]] -> path
+  local f="$1/${4:-takserver-fed-hub-$2.noarch.rpm}"
+  mkdir -p "$1"
+  printf '\xed\xab\xee\xdb\nNAME=%s\nVERSION=%s\nRELEASE=%s\n' "${3:-takserver-fed-hub}" "${2%%-*}" "${2#*-}" > "$f"
+  printf '%s' "$f"
+}
 make_zip() {  # make_zip PATH VERSION
   local src=$T/zipsrc/fedhub-docker-$2
   rm -rf "$T/zipsrc"; mkdir -p "$src/docker" "$src/tak"
@@ -217,6 +225,16 @@ EOF
 echo "dnf $*" >> "$L/dnf"
 case " $* " in *" podman "*) ln -sf "$T/optbin/docker" "$T/shims/podman" ;; esac
 exit 0
+EOF
+  # rpm -qp reads the stand-in made by make_rpm; nothing is installed.
+  cat > "$S/rpm" <<'EOF'
+#!/bin/bash
+case "$1" in
+  -qp) f=${!#}
+       [ "$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n')" = edabeedb ] || exit 1
+       tag=${3#%\{}; tag=${tag%\}}; sed -n "s/^$tag=//p" "$f" | tr -d '\n'; exit 0 ;;
+  -q)  echo "package ${!#} is not installed"; exit 1 ;;
+esac
 EOF
   cat > "$S/java" <<'EOF'
 #!/bin/bash
@@ -315,7 +333,7 @@ yaml_get() { python3 -I -c 'import sys, yaml; v = (yaml.safe_load(open(sys.argv[
 # Source the libraries into the test shell (functions only, nothing runs).
 load_libs() {
   # shellcheck disable=SC1091
-  . "$REPO/lib/common.sh"; . "$REPO/lib/fedhub.sh"; . "$REPO/lib/fedhub_deb.sh"; . "$REPO/lib/fedhub_docker.sh"
+  . "$REPO/lib/common.sh"; . "$REPO/lib/fedhub.sh"; . "$REPO/lib/fedhub_deb.sh"; . "$REPO/lib/fedhub_docker.sh"; . "$REPO/lib/fedhub_rpm.sh"
 }
 t() {  # t NAME FUNCTION
   CUR=$1
@@ -374,6 +392,54 @@ test_discovery() {
   check "clean: ~user" test "$(fh_clean_path "~$ME/x")" = "$HOME/x"
 }
 
+test_discovery_rpm() {
+  load_libs
+  local r1 r2 d z f
+  r1=$(make_rpm "$HOME/Downloads/fedhub" 5.8-RELEASE92)
+  r2=$(make_rpm "$HOME/Downloads/fedhub" 5.8-RELEASE104)
+  d=$(make_deb "$HOME/Downloads" 5.8-RELEASE200)
+  z="$HOME/Downloads/takserver-fed-hub-docker-5.8-RELEASE-300.zip"; make_zip "$z" 5.8-RELEASE-300
+  check "finds the .rpm too" test "$(fh_find_artifacts | grep -c '\.rpm$')" = 2
+  DISTRO_FAMILY=rhel
+  check "RHEL: the newest .rpm, before the zip and a newer .deb" test "$(fh_pick_artifact)" = "$r2"
+  check "rpm recognised by its package name" test "$(fh_artifact_kind "$r2")" = rpm
+  f=$(make_rpm "$T/x" 1.0-1 takserver-fed-hub hub.rpm)
+  check "  ... whatever the file is called" test "$(fh_artifact_kind "$f")" = rpm
+  f=$(make_rpm "$T/x" 5.8-1 takserver takserver-fed-hub-other.rpm)
+  check "  ... another package with a fed-hub name: rejected" test -z "$(fh_artifact_kind "$f")"
+  printf 'not an rpm' > "$T/x/takserver-fed-hub-9.rpm"
+  check "  ... not an rpm at all: rejected" test -z "$(fh_artifact_kind "$T/x/takserver-fed-hub-9.rpm")"
+  # Without rpm (a Debian box): the file name and the magic.
+  mv "$S/rpm" "$T/rpm.off"
+  if ! command -v rpm >/dev/null 2>&1; then
+    check "no rpm tool: *fed*hub*.rpm with the magic" test "$(fh_artifact_kind "$r2")" = rpm
+    check "  ... renamed: not recognised" test -z "$(fh_artifact_kind "$T/x/hub.rpm")"
+    check "  ... no magic: not recognised" test -z "$(fh_artifact_kind "$T/x/takserver-fed-hub-9.rpm")"
+  fi
+  mv "$T/rpm.off" "$S/rpm"
+  rm -f "$r1" "$r2"
+  check "RHEL without an .rpm: the zip, never the .deb" test "$(fh_pick_artifact)" = "$z"
+  rm -f "$z"
+  check "RHEL with only a .deb: nothing picked" test -z "$(fh_pick_artifact)"
+  check "  ... but it is named as the wrong package" test "$(fh_wrong_package)" = "$d"
+  check "  ... 'download the .rpm'" grep -q "Ubuntu/Debian package.*download the .rpm (or the Docker .zip)" <<< "$(fh_wrong_package_why "$d")"
+  rm -f "$d"; r1=$(make_rpm "$HOME/Downloads" 5.8-RELEASE92)
+  DISTRO_FAMILY=debian
+  check "Debian with only an .rpm: nothing picked" test -z "$(fh_pick_artifact)"
+  check "  ... named as the Rocky/RHEL package, 'download the .deb'" grep -q "Rocky/Alma/RHEL package.*download the .deb (or the Docker .zip)" <<< "$(fh_wrong_package_why "$(fh_wrong_package)")"
+}
+
+test_discovery_sudo_home() {
+  # Under sudo HOME is root's; the invoking user's ~/Downloads is searched.
+  local r
+  r=$(make_rpm "$HOME/Downloads" 5.8-RELEASE104)
+  mkdir -p "$T/roothome"
+  printf '#!/bin/bash\n[ "$1" = passwd ] && [ "$2" = someone ] && { echo "someone:x:1:1::%s:/bin/bash"; exit 0; }\nexit 2\n' "$HOME" > "$S/getent"
+  set_os rocky 9 "rhel centos fedora"
+  check "SUDO_USER's Downloads searched, HOME has none" bash -c '. "$1/lib/common.sh"; . "$1/lib/fedhub.sh"; [ "$(fh_pick_artifact)" = "$2" ]' _ "$REPO" "$r"
+  HOME=$T/roothome SUDO_USER=someone check "  ... from root's HOME" bash -c '. "$1/lib/common.sh"; . "$1/lib/fedhub.sh"; [ "$(fh_pick_artifact)" = "$2" ]' _ "$REPO" "$r"
+}
+
 test_prompt() {
   local deb out rc
   deb=$(make_deb "$T/elsewhere/with space" 5.8-RELEASE75)
@@ -411,9 +477,23 @@ test_mode() {
   out=$(load_libs; DISTRO_FAMILY=rhel; ARTIFACT=x.deb; fh_mode_for deb 2>&1); rc=$?
   check ".deb on RHEL is refused" test "$rc" = 1
   check "  ... suggesting the Docker zip" grep -q "Docker release" <<< "$out"
+  check "  ... and the .rpm" grep -q "download the .rpm" <<< "$out"
+  out=$(load_libs; DISTRO_FAMILY=rhel; ARTIFACT=x.rpm; fh_mode_for rpm; echo "$MODE"); check ".rpm on RHEL -> rpm mode" test "$out" = rpm
+  out=$(load_libs; DISTRO_FAMILY=debian; ARTIFACT=x.rpm; fh_mode_for rpm 2>&1); rc=$?
+  check ".rpm on Debian is refused" test "$rc" = 1
+  check "  ... 'download the .deb'" grep -q "Rocky/Alma/RHEL package.*download the .deb" <<< "$out"
+  local rpm; rpm=$(make_rpm "$T/r" 5.8-RELEASE104)
+  run_fh --artifact "$rpm" --host h.example; expect_rc 1 "install-fedhub.sh refuses an .rpm on Ubuntu"
+  check "  ... nothing installed" test ! -e "$L/apt"
   set_os rocky 9 "rhel centos fedora"
   local deb; deb=$(make_deb "$T/d" 5.8-RELEASE75)
   run_fh --artifact "$deb" --host h.example; expect_rc 1 "install-fedhub.sh refuses a .deb on Rocky"
+  check "  ... 'this is the Ubuntu package; download the .rpm'" grep -q "Ubuntu/Debian package.*download the .rpm" <<< "$OUT"
+  # Only the .deb in Downloads on Rocky, no terminal: says why it isn't used.
+  mv "$deb" "$HOME/Downloads/"
+  run_fh < /dev/null; expect_rc 2 "Rocky, only a .deb in Downloads: skipped"
+  check "  ... explains the .deb is the Ubuntu package" grep -q "is the Ubuntu/Debian package" <<< "$OUT"
+  check "  ... asks for the .rpm or Docker .zip" grep -q "the .rpm or Docker .zip" <<< "$OUT"
 }
 
 test_mongo_repo() {
@@ -940,6 +1020,14 @@ test_section() {
   # The real script's --check exit 3 through the section, no terminal.
   out=$(load_libs; FEDHUB_TTY=$T/no-tty; HERE=$REPO; fedhub_section raven 2>&1; echo "rc=$?")
   check "real --check through the section: warns, returns 0" bash -c 'grep -q "rc=0" <<< "$1" && grep -q "not installed" <<< "$1"' _ "$out"
+  sed -i '/^RAVEN_FEDHUB_DECLINED=/d' "$RAVEN_HOME/.install-answers"
+  out=$(load_libs; FEDHUB_TTY=$T/no-tty; HERE=$REPO; fedhub_section raven 2>&1)
+  check "  ... names the .deb on Ubuntu" grep -q "Download it from tak.gov (the .deb, or the Docker .zip)" <<< "$out"
+  set_os rocky 9 "rhel centos fedora"
+  out=$(load_libs; FEDHUB_TTY=$T/no-tty; HERE=$REPO; fedhub_section raven 2>&1)
+  check "  ... and the .rpm on Rocky" grep -q "Download it from tak.gov (the .rpm, or the Docker .zip)" <<< "$out"
+  out=$(load_libs; FEDHUB_TTY=$T/no-tty; HERE=$REPO; fedhub_section legacy 2>&1)
+  check "  ... legacy layout on Rocky: the .rpm's file name" grep -q -- "--artifact /path/to/takserver-fed-hub-<ver>.noarch.rpm" <<< "$out"
 }
 
 test_finish_install_wiring() {
@@ -990,6 +1078,8 @@ test_no_avx() {
 
 t skip                test_skip
 t discovery           test_discovery
+t discovery_rpm       test_discovery_rpm
+t discovery_sudo_home test_discovery_sudo_home
 t prompt              test_prompt
 t mode                test_mode
 t mongo_repo          test_mongo_repo

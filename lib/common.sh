@@ -1050,6 +1050,9 @@ fedhub_skip_requested() {
 # install is not asked about Federation Hub twice.
 fedhub_section() {
   local layout=${1:-raven} script="${FEDHUB_SCRIPT:-$HERE/install-fedhub.sh}" rc=0 rc2=0 out declined
+  local pkg=".deb" pkg_file="takserver-fed-hub_<ver>_all.deb"
+  # Rocky/Alma/RHEL get TAK.gov's .rpm; the .deb can't be installed there.
+  [ "$DISTRO_FAMILY" = rhel ] && pkg=".rpm" pkg_file="takserver-fed-hub-<ver>.noarch.rpm"
   [ "${RAVEN_FEDHUB_SECTION_DONE:-0}" = 1 ] && return 0
   export RAVEN_FEDHUB_SECTION_DONE=1
   fedhub_skip_requested && return 0
@@ -1064,7 +1067,7 @@ fedhub_section() {
     3)
       declined=$(as_root sed -n 's/^RAVEN_FEDHUB_DECLINED=//p' "$RAVEN_HOME/.install-answers" 2>/dev/null | tail -n 1 || true)
       if [ "$layout" = legacy ]; then
-        warn "Federation Hub is not installed (legacy layout: not installed automatically). To install it: $script --artifact /path/to/takserver-fed-hub_<ver>_all.deb"
+        warn "Federation Hub is not installed (legacy layout: not installed automatically). To install it: $script --artifact /path/to/$pkg_file"
       elif [ "$declined" = 1 ]; then
         ok "Federation Hub not installed (you answered 'never'; to install it: $script --artifact PATH)"
       elif { : < "${FEDHUB_TTY:-/dev/tty}"; } 2>/dev/null; then
@@ -1076,7 +1079,7 @@ fedhub_section() {
           *) warn "Federation Hub install failed (exit $rc2; output above). Raven itself is fine. Retry with: $script --artifact /path/to/the/release" ;;
         esac
       else
-        warn "Federation Hub is not installed. Download it from tak.gov (the .deb, or the Docker .zip), then run: $script --artifact /path/to/the/file"
+        warn "Federation Hub is not installed. Download it from tak.gov (the $pkg, or the Docker .zip), then run: $script --artifact /path/to/the/file"
       fi ;;
     4)
       if [ "$layout" = legacy ]; then

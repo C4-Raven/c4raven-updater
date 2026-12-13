@@ -208,15 +208,37 @@ from your TAK.gov account:
 | File | Use it on |
 |------|-----------|
 | `takserver-fed-hub_<version>_all.deb` | Ubuntu / Debian (preferred there) |
+| `takserver-fed-hub-<version>.noarch.rpm` | Rocky / Alma / RHEL 9 (preferred there) |
 | the Federation Hub Docker release, a `.zip` with `fed`, `hub` and `docker` in its name | Ubuntu / Debian, or Rocky / Alma / RHEL 9 |
 
 Copy it to the Raven server, into `~/Downloads` of the user you will run
 the installer as (a subfolder is fine). It is then found without you
 typing the path.
 
+When both are there, the package for your system (the `.deb` or the `.rpm`)
+is used before the Docker `.zip`. The `.deb` can't be installed on Rocky and
+the `.rpm` can't be installed on Ubuntu; the installer says so and asks for
+the right file.
+
 Not supported: the `.deb` on Debian 13 (it needs OpenJDK 17, which Debian
 13 does not ship; use the Docker `.zip`), and Debian on ARM (MongoDB only
 publishes amd64 packages for Debian).
+
+#### The `.rpm` on Rocky / Alma / RHEL 9
+
+It installs the same way as the `.deb`: Java 17 (`java-17-openjdk-headless`),
+MongoDB 8.0 from MongoDB's own repository
+(`/etc/yum.repos.d/mongodb-org-8.0.repo`, signed with MongoDB's key, which is
+checked against a fixed fingerprint before it is trusted), the package through
+`dnf`, then the same certificates, unit and settings as on Ubuntu. With
+firewalld on, 9100-9102/tcp are opened. With SELinux enforcing, the database
+folder (`/var/lib/mongodb`, where TAK's `configure.sh` moves it) gets a
+permanent `mongod_var_lib_t` label; that needs `semanage`
+(`policycoreutils-python-utils`), and the installer warns if it is missing.
+
+The package writes its own `federation-hub.service` on every install and
+upgrade, one that never restarts the hub. The installer replaces it each time
+(the package's copy is kept as `federation-hub.service.bak-<date>`).
 
 #### Docker or Podman
 
@@ -231,7 +253,7 @@ version 4 or newer for the Docker release.
 A new release only opens the existing database if it brings the same MongoDB
 version. If not, the installer stops and says what to do.
 
-The same goes for the `.deb` hub. If MongoDB was removed but its database
+The same goes for the `.deb` and `.rpm` hub. If MongoDB was removed but its database
 folder (`/var/lib/mongodb`) is still there, the installer finds out which
 MongoDB made it (from the folder's `diagnostic.data`, a
 `.c4raven-mongodb-version` note it leaves there, or mongod's log). It then
@@ -276,7 +298,12 @@ As your normal sudo-capable user, **not** root and **not** `raven`:
 cd ~/c4raven-updater && git pull --ff-only    # always get the current scripts first
 ./install-fedhub.sh                            # finds the file in ~/Downloads
 ./install-fedhub.sh --artifact /path/to/takserver-fed-hub_5.8-RELEASE92_all.deb   # or name it yourself
+./install-fedhub.sh --artifact /path/to/takserver-fed-hub-5.8-RELEASE104.noarch.rpm   # Rocky / Alma / RHEL
 ```
+
+To upgrade an installed hub, pass the newer file the same way (`--artifact`).
+A newer file in `~/Downloads` is not installed on its own. An older one is
+refused.
 
 ### 3. Answer its questions
 
@@ -285,7 +312,7 @@ At most three, and only the first time:
 | Question | What to answer |
 |----------|----------------|
 | `Found a Federation Hub release: ... Use it? [Y/n]` | Enter, if that is the file you want. |
-| `Path to the Federation Hub .deb or Docker .zip (Enter to skip, 'never' to stop asking)` | Shown only when no file was found. Give the full path. Enter skips Federation Hub for now. `never` stops `update.sh` and `finish-install.sh` offering it again. |
+| `Path to the Federation Hub .deb or Docker .zip (Enter to skip, 'never' to stop asking)` (`.rpm` on Rocky / Alma / RHEL) | Shown only when no file was found. Give the full path. Enter skips Federation Hub for now. `never` stops `update.sh` and `finish-install.sh` offering it again. |
 | `Host name or IP clients and Raven will use for Federation Hub [192.168.x.x]` | See below. |
 
 **The host question.** The hub's server certificate is issued for exactly
@@ -311,7 +338,7 @@ Every step checks first and only does what is missing:
 
 - MongoDB (Federation Hub's database), with a password-protected user
   (MongoDB 4.4 on a CPU without AVX, see above)
-- Federation Hub itself, from the `.deb` (a systemd service) or the Docker
+- Federation Hub itself, from the `.deb` or `.rpm` (a systemd service) or the Docker
   release (two containers)
 - its CA and certificates: the server certificate for your host, an admin
   certificate, and the certificate Raven connects with
@@ -378,6 +405,10 @@ someone starts it. `--check` then prints a note saying so. Fix it with:
 ./install-fedhub.sh --repair-unit
 sudo systemctl start federation-hub    # only if it is down right now
 ```
+
+The `.rpm` writes that old unit again on every upgrade; a full
+`./install-fedhub.sh` run (which an upgrade is) replaces it again, and
+`--repair-unit` works on `.rpm` installs too.
 
 `--repair-unit` only rewrites that unit (the old one is kept as
 `federation-hub.service.bak-<date>`), so it is safe on any layout,

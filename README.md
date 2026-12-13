@@ -31,8 +31,9 @@ and it is safe to run again.
 
 > [!TIP]
 > **Want Federation Hub** (to link this server to other TAK servers)?
-> Download `takserver-fed-hub_<version>_all.deb` (or the Federation Hub
-> Docker `.zip`) from your [TAK.gov](https://tak.gov) account into
+> Download `takserver-fed-hub_<version>_all.deb` (Ubuntu / Debian),
+> `takserver-fed-hub-<version>.noarch.rpm` (Rocky / Alma / RHEL 9), or the
+> Federation Hub Docker `.zip` from your [TAK.gov](https://tak.gov) account into
 > **`~/Downloads`**, then run `./install-fedhub.sh`
 > ([more](#federation-hub)).
 

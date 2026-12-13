@@ -1,12 +1,12 @@
-# Federation Hub helpers shared by both release forms (the .deb and the Docker
-# zip): settings, the remembered answers, finding the release in ~/Downloads,
+# Federation Hub helpers shared by the release forms (the .deb, the .rpm and
+# the Docker zip): settings, the remembered answers, finding the release in ~/Downloads,
 # the certificates, the Federation Hub YAML files, and connecting Raven to it.
 # Sourced by install-fedhub.sh after lib/common.sh. Not run.
 #
 # Every path is overridable from the environment so tests can point it at a
 # temporary directory; the defaults are the real locations.
 # shellcheck shell=bash
-# Settings and state here are read by fedhub_deb.sh / fedhub_docker.sh and
+# Settings and state here are read by fedhub_deb.sh / fedhub_rpm.sh / fedhub_docker.sh and
 # install-fedhub.sh; `A && B || die` is the intended idiom throughout.
 # shellcheck disable=SC2034,SC2015
 
@@ -14,8 +14,8 @@
 . "$(dirname "${BASH_SOURCE[0]}")/fedhub_engine.sh"
 
 # ---- settings -------------------------------------------------------------------
-FEDHUB_ROOT="${FEDHUB_ROOT:-/opt/tak/federation-hub}"            # the .deb's home
-FEDHUB_TAK_USER="${FEDHUB_TAK_USER:-tak}"                         # the .deb's service user
+FEDHUB_ROOT="${FEDHUB_ROOT:-/opt/tak/federation-hub}"            # the .deb's / .rpm's home
+FEDHUB_TAK_USER="${FEDHUB_TAK_USER:-tak}"                         # the packages' service user
 FEDHUB_DOCKER_BASE="${FEDHUB_DOCKER_BASE:-/opt/fedhub-docker}"   # <ver>/ per Docker release
 FEDHUB_DOCKER_DB_DIR="${FEDHUB_DOCKER_DB_DIR:-/var/lib/fedhub-docker-mongodb}"
 SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
@@ -69,6 +69,15 @@ fh_detect_backend() {
 }
 
 fh_q() { printf '%q' "$1"; }
+
+# fh_native [MODE] -- 0 for the hub installed from TAK.gov's package (deb on
+# Debian/Ubuntu, rpm on Rocky/Alma/RHEL): the same /opt/tak/federation-hub,
+# tak user, federation-hub.service and host MongoDB; only the package
+# manager differs. MODE defaults to $MODE.
+fh_native() {
+  case "${1-${MODE:-}}" in deb|rpm) return 0 ;; esac
+  return 1
+}
 
 # ---- small file helpers --------------------------------------------------------------
 # fh_install_file MODE OWNER DEST  (content on stdin) -- returns 0 if it wrote
@@ -163,13 +172,14 @@ fh_clean_path() {
 }
 
 # ---- the release artifact ------------------------------------------------------------------
-# fh_artifact_kind PATH -> deb | zip | "" (not a Federation Hub release)
+# fh_artifact_kind PATH -> deb | rpm | zip | "" (not a Federation Hub release)
 fh_artifact_kind() {
   local f=$1 base
   [ -f "$f" ] || return 0
   base=$(basename "$f" | tr '[:upper:]' '[:lower:]')
   case "$base" in
     *fed*hub*.deb) echo deb ;;
+    *.rpm) if fh_rpm_is_fedhub "$f" "$base"; then echo rpm; fi ;;
     *.zip)
       # Any zip that holds a fedhub-docker release (tak/version.txt plus the
       # Dockerfiles), whatever it was renamed to.
@@ -181,6 +191,29 @@ sys.exit(0 if ok else 1)
 PY
       then echo zip; fi ;;
   esac
+}
+
+# fh_rpm_is_fedhub PATH LOWERCASE_NAME -- PATH is TAK.gov's takserver-fed-hub
+# rpm: by the package name inside it where rpm can read it (any file name,
+# as for the zip), else by its file name (*fed*hub*.rpm) and the rpm magic
+# (the lead's first four bytes, ed ab ee db).
+fh_rpm_is_fedhub() {
+  local f=$1 base=$2 name magic
+  if command -v rpm >/dev/null 2>&1; then
+    name=$(rpm -qp --qf '%{NAME}' "$f" 2>/dev/null || true)
+    [ "$name" = "$FEDHUB_PKG" ]
+    return
+  fi
+  case "$base" in *fed*hub*.rpm) ;; *) return 1 ;; esac
+  magic=$(head -c 4 "$f" 2>/dev/null | od -An -tx1 | tr -d ' \n')
+  [ "$magic" = edabeedb ]
+}
+
+# fh_release_forms -> the release files that work on this distribution, for
+# messages.
+fh_release_forms() {
+  if [ "$DISTRO_FAMILY" = rhel ]; then printf '.rpm or Docker .zip'
+  else printf '.deb or Docker .zip'; fi
 }
 
 # Home directories to search: the sudo user's, $HOME, and whoever owns the
@@ -200,31 +233,54 @@ fh_search_homes() {
 fh_find_artifacts() {
   local h
   while IFS= read -r h; do
-    find "$h/Downloads" -maxdepth 3 -type f \( -iname '*fed*hub*.deb' -o -iname '*fed*hub*docker*.zip' \) -print 2>/dev/null || true
+    find "$h/Downloads" -maxdepth 3 -type f \( -iname '*fed*hub*.deb' -o -iname '*fed*hub*.rpm' -o -iname '*fed*hub*docker*.zip' \) -print 2>/dev/null || true
   done < <(fh_search_homes)
 }
 
-# fh_pick_artifact -- the best candidate for this distro: on RHEL only the
-# Docker zip can work; on Debian/Ubuntu the .deb is preferred (native
-# packages, no container engine needed). Newest by `sort -V` on the file name.
+# fh_newest -- of the paths on stdin, the newest by `sort -V` on the file name.
+fh_newest() {
+  while IFS= read -r p; do [ -n "$p" ] && printf '%s\t%s\n' "${p##*/}" "$p"; done \
+    | sort -t "$(printf '\t')" -k1,1V | tail -n 1 | cut -f2-
+}
+
+# fh_pick_artifact -- the best candidate for this distro: the native package
+# is preferred (no container engine needed): the .rpm on RHEL/Rocky, the
+# .deb on Debian/Ubuntu; else the Docker zip, which runs on both. The other
+# family's package can't be installed here and is never picked.
 fh_pick_artifact() {
-  local all debs zips pick
+  local all native zips pick
   all=$(fh_find_artifacts | sort -u)
   [ -n "$all" ] || return 0
-  debs=$(printf '%s\n' "$all" | grep -iE '\.deb$' || true)
+  if [ "$DISTRO_FAMILY" = rhel ]; then native=$(printf '%s\n' "$all" | grep -iE '\.rpm$' || true)
+  else native=$(printf '%s\n' "$all" | grep -iE '\.deb$' || true); fi
   zips=$(printf '%s\n' "$all" | grep -iE '\.zip$' || true)
-  if [ "$DISTRO_FAMILY" = rhel ]; then pick=$zips
-  elif [ -n "$debs" ]; then pick=$debs
-  else pick=$zips; fi
+  if [ -n "$native" ]; then pick=$native; else pick=$zips; fi
   [ -n "$pick" ] || return 0
-  printf '%s\n' "$pick" | while IFS= read -r p; do printf '%s\t%s\n' "${p##*/}" "$p"; done \
-    | sort -t "$(printf '\t')" -k1,1V | tail -n 1 | cut -f2-
+  printf '%s\n' "$pick" | fh_newest
+}
+
+# fh_wrong_package -- the newest of the OTHER family's packages in
+# ~/Downloads (a .deb on RHEL/Rocky, an .rpm on Debian/Ubuntu), for the hint
+# when nothing usable was found.
+fh_wrong_package() {
+  local ext=rpm
+  [ "$DISTRO_FAMILY" = rhel ] && ext=deb
+  fh_find_artifacts | sort -u | grep -iE "\.$ext\$" | fh_newest || true
+}
+
+# fh_wrong_package_why PATH -> why PATH can't be used here and what to get.
+fh_wrong_package_why() {
+  if [ "$DISTRO_FAMILY" = rhel ]; then
+    echo "$1 is the Ubuntu/Debian package and can't be installed on this Rocky/Alma/RHEL system; download the .rpm (or the Docker .zip) from tak.gov"
+  else
+    echo "$1 is the Rocky/Alma/RHEL package and can't be installed on this Debian/Ubuntu system; download the .deb (or the Docker .zip) from tak.gov"
+  fi
 }
 
 # fh_choose_artifact -- sets ARTIFACT, or exits 2 (skipped / declined /
 # nothing found when nobody can be asked).
 fh_choose_artifact() {
-  local found ans p kind
+  local found ans p kind wrong
   if [ "$(answers_get RAVEN_FEDHUB_DECLINED)" = 1 ]; then
     echo "Federation Hub: skipped (you chose 'never' earlier; run $FH_SELF --artifact PATH to install it anyway)."
     exit 2
@@ -240,7 +296,9 @@ fh_choose_artifact() {
     if [ -n "$found" ]; then
       echo "Federation Hub: found $found but nobody to confirm it (no terminal). Install it with: $FH_SELF --artifact $(fh_q "$found")"
     else
-      echo "Federation Hub: no release found in ~/Downloads and no terminal to ask. Download it from tak.gov, then run: $FH_SELF --artifact /path/to/the/file"
+      wrong=$(fh_wrong_package)
+      [ -z "$wrong" ] || echo "Federation Hub: $(fh_wrong_package_why "$wrong")."
+      echo "Federation Hub: no release found in ~/Downloads and no terminal to ask. Download it from tak.gov (the $(fh_release_forms)), then run: $FH_SELF --artifact /path/to/the/file"
     fi
     exit 2
   fi
@@ -250,10 +308,16 @@ fh_choose_artifact() {
     fh_ask "Use it? [Y/n] " ans || ans=n
     case "$ans" in ''|[Yy]*) ARTIFACT=$found; return 0 ;; esac
   else
-    echo "No Federation Hub release (takserver-fed-hub_*.deb or *fedhub-docker*.zip) found in ~/Downloads." >&2
+    wrong=$(fh_wrong_package)
+    [ -z "$wrong" ] || echo "Note: $(fh_wrong_package_why "$wrong")." >&2
+    if [ "$DISTRO_FAMILY" = rhel ]; then
+      echo "No Federation Hub release (takserver-fed-hub-*.noarch.rpm or *fedhub-docker*.zip) found in ~/Downloads." >&2
+    else
+      echo "No Federation Hub release (takserver-fed-hub_*.deb or *fedhub-docker*.zip) found in ~/Downloads." >&2
+    fi
   fi
   while true; do
-    fh_ask "Path to the Federation Hub .deb or Docker .zip (Enter to skip, 'never' to stop asking): " ans || ans=""
+    fh_ask "Path to the Federation Hub $(fh_release_forms) (Enter to skip, 'never' to stop asking): " ans || ans=""
     p=$(fh_clean_path "$ans")
     case "$p" in
       "") echo "Federation Hub: skipped."; exit 2 ;;
@@ -264,22 +328,30 @@ fh_choose_artifact() {
     esac
     if [ ! -f "$p" ]; then echo "    no such file: $p" >&2; continue; fi
     kind=$(fh_artifact_kind "$p")
-    if [ -z "$kind" ]; then echo "    not a Federation Hub .deb or Docker release zip: $p" >&2; continue; fi
+    if [ -z "$kind" ]; then echo "    not a Federation Hub .deb, .rpm or Docker release zip: $p" >&2; continue; fi
+    if { [ "$kind" = deb ] && [ "$DISTRO_FAMILY" = rhel ]; } || { [ "$kind" = rpm ] && [ "$DISTRO_FAMILY" != rhel ]; }; then
+      echo "    $(fh_wrong_package_why "$p")" >&2; continue
+    fi
     ARTIFACT=$(readlink -f "$p")
     return 0
   done
 }
 
-# fh_mode_for KIND -> sets MODE, or dies (a .deb on RHEL).
+# fh_mode_for KIND -> sets MODE, or dies (the other family's package).
 fh_mode_for() {
   case "$1" in
     deb)
       if [ "$DISTRO_FAMILY" = rhel ]; then
-        die "$ARTIFACT is the Debian/Ubuntu package; it can't be installed on this $DISTRO_FAMILY system. Download the Federation Hub Docker release (a takserver-fed-hub-docker-<version>.zip) from tak.gov and run: $FH_SELF --artifact /path/to/that.zip"
+        die "$(fh_wrong_package_why "$ARTIFACT"): the takserver-fed-hub-<version>.noarch.rpm, or the Federation Hub Docker release (a takserver-fed-hub-docker-<version>.zip). Then run: $FH_SELF --artifact /path/to/that/file"
       fi
       MODE=deb ;;
+    rpm)
+      if [ "$DISTRO_FAMILY" != rhel ]; then
+        die "$(fh_wrong_package_why "$ARTIFACT"): the takserver-fed-hub_<version>_all.deb, or the Federation Hub Docker release (a takserver-fed-hub-docker-<version>.zip). Then run: $FH_SELF --artifact /path/to/that/file"
+      fi
+      MODE=rpm ;;
     zip) MODE=docker ;;
-    *) die "$ARTIFACT is not a Federation Hub .deb or Docker release zip." ;;
+    *) die "$ARTIFACT is not a Federation Hub .deb, .rpm or Docker release zip." ;;
   esac
 }
 
@@ -321,14 +393,14 @@ fh_resolve_host() {
 }
 
 # ---- mode context -------------------------------------------------------------------------
-# fh_set_context deb | docker VERSION -- where this release keeps its files.
+# fh_set_context deb | rpm | docker VERSION -- where this release keeps its files.
 #   FH_HOME   the federation-hub directory on the host
 #   FH_FILES  its certs/files on the host
 #   FH_REF    the same certs/files as written into the hub's YAML (container
 #             path for Docker)
 fh_set_context() {
   MODE=$1
-  if [ "$MODE" = deb ]; then
+  if fh_native; then
     FH_HOME=$FEDHUB_ROOT
     FH_REF_HOME=$FEDHUB_ROOT
     FH_CERT_OWNER=$FEDHUB_TAK_USER
@@ -358,13 +430,13 @@ fh_host_path() {
 }
 
 # fh_cert_sh 'shell' -- run in the certs directory as whoever owns the
-# certificates: the tak user (.deb) or root inside the container (Docker).
+# certificates: the tak user (.deb/.rpm) or root inside the container (Docker).
 # The passwords are sourced from the passwords file inside that shell, so
 # they never appear on a command line (sudo logs those, ps shows them).
 fh_cert_sh() {
   local pre
   pre="set -e; set -a; . ./.fedhub-cert-passwords; COUNTRY=$(fh_q "$FEDHUB_CERT_COUNTRY") STATE=$(fh_q "$FEDHUB_CERT_STATE") CITY=$(fh_q "$FEDHUB_CERT_CITY") ORGANIZATION=$(fh_q "$FEDHUB_CERT_ORG") ORGANIZATIONAL_UNIT=$(fh_q "$FEDHUB_CERT_OU"); set +a"
-  if [ "$MODE" = deb ]; then
+  if fh_native; then
     as_user_sh "$FEDHUB_TAK_USER" "cd $(fh_q "$FH_CERTS") && $pre && $1" </dev/null
   else
     fh_ctr exec "$FH_CONTAINER" bash -c "cd $FH_CONTAINER_HOME/certs && $pre && $1" </dev/null
@@ -1042,7 +1114,7 @@ EOF
 # fh_protect_configs -- the hub's files that hold passwords (the broker and UI
 # configuration, the backups fh_yml_set keeps of them, and the database
 # setup's create_user.js) readable only by the hub's owner (the tak user for
-# the .deb, root for Docker, whose containers run as root). Every run: a
+# the .deb/.rpm, root for Docker, whose containers run as root). Every run: a
 # package upgrade puts them back to 0644.
 fh_protect_configs() {
   local f g n=0 st want

@@ -22,17 +22,17 @@ FEDHUB_MONGO44_TAG=docker.io/library/mongo:4.4
 FEDHUB_MONGO44_DIGEST=sha256:4be76f674fc4b27859816811b8baa3c51830eb1dbf4ca81a51e26b79edd662ef
 FEDHUB_MONGO44_IMAGE="${FEDHUB_MONGO44_IMAGE:-docker.io/library/mongo@$FEDHUB_MONGO44_DIGEST}"
 FEDHUB_MONGO44_BASE="${FEDHUB_MONGO44_BASE:-/var/lib/fedhub-mongodb44}"  # db/ and credentials
-FEDHUB_MONGO44_PORT="${FEDHUB_MONGO44_PORT:-27117}"   # on 127.0.0.1, for the .deb hub; never clashes with a mongod on 27017
-FEDHUB_MONGO44_UNIT=fedhub-mongodb                     # container and systemd unit of the .deb hub
+FEDHUB_MONGO44_PORT="${FEDHUB_MONGO44_PORT:-27117}"   # on 127.0.0.1, for the .deb/.rpm hub; never clashes with a mongod on 27017
+FEDHUB_MONGO44_UNIT=fedhub-mongodb                     # container and systemd unit of the .deb/.rpm hub
 FEDHUB_MONGO_DATA="${FEDHUB_MONGO_DATA:-/var/lib/mongodb}"  # the distribution packages' mongod
 
 # fh_mongo44_wanted -- 0 if this hub's database is (to be) MongoDB 4.4: it
 # already is, whatever CPU the machine has now (the data only opens with 4.4),
-# or the CPU has no AVX and no MongoDB is running for the .deb hub to use.
+# or the CPU has no AVX and no MongoDB is running for the .deb/.rpm hub to use.
 fh_mongo44_wanted() {
   as_root test -e "$FEDHUB_MONGO44_BASE/db/WiredTiger" && return 0
   fh_cpu_lacks_avx || return 1
-  [ "${MODE:-}" = deb ] && unit_active mongod && return 1
+  fh_native && unit_active mongod && return 1
   return 0
 }
 
@@ -279,7 +279,7 @@ fh_have_docker() { command -v docker >/dev/null 2>&1 && ! fh_docker_is_podman &&
 fh_have_podman() {
   local v
   command -v podman >/dev/null 2>&1 || return 1
-  [ "${MODE:-}" = deb ] && return 0
+  fh_native && return 0
   v=$(podman --version 2>/dev/null | sed -n 's/.*version \([0-9][0-9]*\).*/\1/p' | head -n 1)
   [ "${v:-0}" -ge 4 ]
 }
@@ -293,7 +293,7 @@ fh_engine_has_hub() {
 # fh_engine_hub_before -- something a container hub leaves behind is on this
 # machine, even if its containers can't be seen (or were removed to upgrade).
 fh_engine_hub_before() {
-  if [ "${MODE:-}" = deb ]; then as_root test -e "$FEDHUB_MONGO44_BASE/db" || as_root test -f "$SYSTEMD_DIR/$FEDHUB_MONGO44_UNIT.service"
+  if fh_native; then as_root test -e "$FEDHUB_MONGO44_BASE/db" || as_root test -f "$SYSTEMD_DIR/$FEDHUB_MONGO44_UNIT.service"
   else [ -n "$(fh_docker_unpacked_version)" ] || as_root test -e "$FEDHUB_DOCKER_DB_DIR"; fi
 }
 
@@ -320,11 +320,11 @@ fh_engine_detect() {
     if [ "$hd$hp" = 11 ]; then
       FH_ENGINE_PROBLEM="both Docker and Podman have Federation Hub containers. Remove the ones you don't use (sudo docker ps -a; sudo podman ps -a) and re-run."
     elif [ "$hd" = 1 ]; then owner=docker
-    elif [ "$d$up" = 10 ] && { [ "$hp" = 1 ] || { [ "$before" = 0 ] && [ "$want" = podman ] && [ "${MODE:-}" != deb ]; }; }; then
+    elif [ "$d$up" = 10 ] && { [ "$hp" = 1 ] || { [ "$before" = 0 ] && [ "$want" = podman ] && ! fh_native; }; }; then
       FH_ENGINE_PROBLEM="Docker is installed but not running, so it can't be checked for an existing Federation Hub. Start it (sudo systemctl start docker) and re-run."
     elif [ "$hp" = 1 ]; then owner=podman
     elif [ "$before" = 1 ]; then owner=docker
-    elif [ -z "$want" ] && [ "$d$up$p" = 101 ] && [ "${MODE:-}" = deb ]; then want=podman   # a new database; Docker can't have one
+    elif [ -z "$want" ] && [ "$d$up$p" = 101 ] && fh_native; then want=podman   # a new database; Docker can't have one
     fi
     [ -z "$FH_ENGINE_PROBLEM" ] || return 1
   fi
@@ -346,7 +346,7 @@ fh_engine_detect() {
 
 # fh_engine -- an engine that works: what is installed, else podman on
 # RHEL/Rocky (it comes with the distribution; nothing is replaced), where
-# Docker is the unusable snap, and for the .deb hub's database; else docker.io.
+# Docker is the unusable snap, and for the .deb/.rpm hub's database; else docker.io.
 fh_engine() {
   log "Container engine"
   if fh_engine_detect; then
@@ -355,7 +355,7 @@ fh_engine() {
   elif [ "$DISTRO_FAMILY" = rhel ]; then
     pkg_install podman || die "installing podman failed (output above)."
     fh_engine_use podman; fixed "installed podman"
-  elif { [ "${MODE:-}" = deb ] || fh_docker_is_snap; } && pkg_install podman && fh_have_podman; then
+  elif { fh_native || fh_docker_is_snap; } && pkg_install podman && fh_have_podman; then
     fh_engine_use podman; fixed "installed podman"
   elif fh_docker_is_snap; then
     die "Docker here is the snap package (snap list docker), which is confined to folders under /home and can't mount the hub's, and this system's podman is missing or older than version 4. Remove the snap (sudo snap remove docker -- this deletes its own containers and images) and re-run; the installer then installs the distribution's docker.io."
@@ -366,7 +366,7 @@ fh_engine() {
     fh_engine_use docker; fixed "installed docker.io"
   fi
   if [ "$FH_ENGINE" = podman ]; then
-    [ "${MODE:-}" = deb ] || fh_podman_dns
+    fh_native || fh_podman_dns
   elif [ "$HAS_SYSTEMD" = 1 ]; then
     unit_active docker || { as_root systemctl enable --now docker && fixed "started docker"; } || die "docker would not start: sudo journalctl -u docker -n 50"
   fi

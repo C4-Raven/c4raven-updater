@@ -3,12 +3,15 @@
 #
 #   ./install-fedhub.sh [--artifact PATH] [--deb PATH] [--host NAME] [--yes] [--check] [--repair-unit]
 #
-# Federation Hub is licensed: download it from tak.gov first, as either
+# Federation Hub is licensed: download it from tak.gov first, as one of
 #   takserver-fed-hub_<ver>_all.deb          (Debian / Ubuntu)
+#   takserver-fed-hub-<ver>.noarch.rpm       (Rocky / Alma / RHEL 9)
 #   takserver-fed-hub-docker-<ver>.zip       (Docker or Podman; Debian / Ubuntu / RHEL / Rocky 9)
-# Without --artifact it is looked for in ~/Downloads (three levels deep).
+# Without --artifact it is looked for in ~/Downloads (three levels deep), and
+# the package for this system is preferred over the Docker .zip. To upgrade
+# an installed hub, pass the newer file with --artifact.
 #
-#   --artifact PATH  the .deb or Docker .zip (--deb is the same)
+#   --artifact PATH  the .deb, .rpm or Docker .zip (--deb is the same)
 #   --host NAME      the name (or IPv4) the hub's server certificate is issued
 #                    for; Raven and other servers must connect with exactly it
 #   --yes            never ask: use what was found / remembered
@@ -17,11 +20,12 @@
 #                    4 installed but Raven not connected (or the hub's CA is
 #                    not a CA group in the active federation policy).
 #                    It takes no lock (safe while update.sh runs) and ignores
-#                    the skip variables below. An existing .deb install
-#                    whose federation-hub.service never restarts the hub is
-#                    noted (the exit code is unchanged).
+#                    the skip variables below. An existing .deb or .rpm
+#                    install whose federation-hub.service never restarts the
+#                    hub is noted (the exit code is unchanged).
 #   --repair-unit    only upgrade that old federation-hub.service so systemd
-#                    restarts the hub when it dies (.deb installs; a backup of
+#                    restarts the hub when it dies (.deb and .rpm installs; the
+#                    .rpm writes the old unit again on every upgrade; a backup of
 #                    the old unit is kept). Nothing else is changed, so it is
 #                    safe on any layout; it applies from the hub's next restart.
 #
@@ -85,6 +89,8 @@ FH_SELF="$HERE/install-fedhub.sh"
 . "$HERE/lib/fedhub.sh"
 # shellcheck source=lib/fedhub_deb.sh
 . "$HERE/lib/fedhub_deb.sh"
+# shellcheck source=lib/fedhub_rpm.sh
+. "$HERE/lib/fedhub_rpm.sh"
 # shellcheck source=lib/fedhub_docker.sh
 . "$HERE/lib/fedhub_docker.sh"
 
@@ -124,16 +130,21 @@ fh_lock() {
   fi
 }
 
-# fh_detect -- what is on this machine already. Sets FH_MODE (deb, docker or
-# empty), FH_INSTALLED (1 = complete) and FH_RESUMABLE (1 = can be finished
-# without the release file).
+# fh_detect -- what is on this machine already. Sets FH_MODE (deb, rpm,
+# docker or empty), FH_INSTALLED (1 = complete) and FH_RESUMABLE (1 = can be
+# finished without the release file). A hub under /opt/tak that no package
+# owns counts as this system's package (rpm on RHEL/Rocky, else deb).
 fh_detect() {
   FH_MODE=$(answers_get RAVEN_FEDHUB_MODE)
   FH_INSTALLED=0
   FH_RESUMABLE=0
   if [ -z "$FH_MODE" ]; then
-    if [ -n "$(fh_deb_installed_version)" ] || as_root test -f "$FEDHUB_ROOT/jars/federation-hub-broker.jar"; then
+    if [ -n "$(fh_rpm_installed_version)" ]; then
+      FH_MODE=rpm
+    elif [ -n "$(fh_deb_installed_version)" ]; then
       FH_MODE=deb
+    elif as_root test -f "$FEDHUB_ROOT/jars/federation-hub-broker.jar"; then
+      if [ "$DISTRO_FAMILY" = rhel ]; then FH_MODE=rpm; else FH_MODE=deb; fi
     elif [ -n "$(fh_docker_unpacked_version)" ]; then
       FH_MODE=docker
     fi
@@ -143,6 +154,10 @@ fh_detect() {
       [ -n "$(fh_deb_installed_version)" ] && FH_RESUMABLE=1
       fh_deb_installed && FH_INSTALLED=1
       FH_VERSION=$(fh_deb_installed_version) ;;
+    rpm)
+      [ -n "$(fh_rpm_installed_version)" ] && FH_RESUMABLE=1
+      fh_rpm_installed && FH_INSTALLED=1
+      FH_VERSION=$(fh_rpm_installed_version) ;;
     docker)
       FH_VERSION=$(answers_get RAVEN_FEDHUB_VERSION)
       [ -n "$FH_VERSION" ] || FH_VERSION=$(fh_docker_unpacked_version)
@@ -175,10 +190,10 @@ fh_check() {
   return 4
 }
 
-# fh_unit_note -- one line when the .deb hub's unit is the old one that never
-# restarts it (stdout, so update.sh / finish-install.sh show it too).
+# fh_unit_note -- one line when the .deb/.rpm hub's unit is the old one that
+# never restarts it (stdout, so update.sh / finish-install.sh show it too).
 fh_unit_note() {
-  if [ "$FH_MODE" = deb ] && fh_deb_unit_outdated; then
+  if fh_native "$FH_MODE" && fh_deb_unit_outdated; then
     echo "Note: federation-hub.service does not restart Federation Hub if it dies; fix with: $FH_SELF --repair-unit"
   fi
   return 0
@@ -187,7 +202,7 @@ fh_unit_note() {
 # fh_repair_unit -- --repair-unit: upgrade the old unit and nothing else.
 fh_repair_unit() {
   fh_detect
-  [ "$FH_MODE" = deb ] || die "--repair-unit is for .deb installs of Federation Hub (the Docker release's containers already restart themselves)."
+  fh_native "$FH_MODE" || die "--repair-unit is for .deb and .rpm installs of Federation Hub (the Docker release's containers already restart themselves)."
   log "Federation Hub service unit"
   if fh_deb_unit_outdated; then
     fh_deb_unit
@@ -265,7 +280,7 @@ fh_main() {
 
   if [ -n "$ARTIFACT" ]; then
     kind=$(fh_artifact_kind "$ARTIFACT")
-    [ -n "$kind" ] || die "$ARTIFACT is not a Federation Hub .deb or Docker release zip."
+    [ -n "$kind" ] || die "$ARTIFACT is not a Federation Hub .deb, .rpm or Docker release zip."
     fh_mode_for "$kind"
     if [ -n "$FH_MODE" ] && [ "$FH_MODE" != "$MODE" ] && [ "$FH_RESUMABLE" = 1 ]; then
       die "Federation Hub is already installed here as the $FH_MODE release; refusing to add the $MODE one as well (both use ports 9100-9102). Remove the old one first."
@@ -287,11 +302,11 @@ fh_main() {
   log "Federation Hub: $MODE release, host $HOST"
 
   FH_CHANGED=0
-  if [ "$MODE" = deb ]; then
-    fh_deb_install "$ARTIFACT"
-  else
-    fh_docker_install "$ARTIFACT"
-  fi
+  case "$MODE" in
+    deb) fh_deb_install "$ARTIFACT" ;;
+    rpm) fh_rpm_install "$ARTIFACT" ;;
+    *)   fh_docker_install "$ARTIFACT" ;;
+  esac
   answers_set RAVEN_FEDHUB_VERSION "$FH_VERSION"
   log "Federation Hub files holding passwords"
   fh_protect_configs
