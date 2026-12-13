@@ -213,9 +213,7 @@ fh_repair_unit() {
 }
 
 fh_summary() {
-  local group user problems
-  group=$(fh_raven_setting RAVEN_FEDHUB_FEDERATE_GROUP); group=${group:-Fed group}
-  user=$(fh_raven_setting RAVEN_FEDHUB_FEDERATE_USERNAME); user=${user:-Server}
+  local problems
   FH_PROBLEMS=""
   problems=$(fh_wiring_problems) || FH_PROBLEMS=${problems:-not connected}
   echo
@@ -239,9 +237,8 @@ fh_summary() {
                    federation policy ($(fh_policy_file));
                    add partner CAs and rules in the admin console
 
-Raven creates the "$group" group (RAVEN_FEDHUB_FEDERATE_GROUP) and the "$user"
-system user in it when it starts (RAVEN_FEDHUB_FEDERATE_ENABLE is on), so there
-is nothing to create by hand.
+Nothing is shared until users are routed: in Raven's web UI, open
+Federation Hub > Users routing and tick the users each partner server gets.
 EOF
   [ -z "$FH_PROBLEMS" ] || warn "Raven is not fully connected to Federation Hub: $FH_PROBLEMS (re-run $FH_SELF after fixing it; $FH_SELF --check shows the state)"
   echo

@@ -554,8 +554,8 @@ test_deb_e2e() {
   check "restart trigger: run dir belongs to the app user" test "$(stat -c %U "$RAVEN_HOME/data/run")" = "$ME"
   check "ufw allowed 9100-9102" grep -q 'ufw allow 9100:9102/tcp' "$L/ufw"
   check "answers recorded" bash -c 'grep -qx RAVEN_FEDHUB_MODE=deb "$1" && grep -qx RAVEN_FEDHUB_HOST=fh.example.test "$1" && grep -qx RAVEN_FEDHUB_VERSION=5.8-RELEASE75 "$1"' _ "$RAVEN_HOME/.install-answers"
-  check "summary names the console, p12 and Fed group" bash -c 'grep -q "https://fh.example.test:9100" <<< "$1" && grep -q fedhub-admin.p12 <<< "$1" && grep -q "Fed group" <<< "$1"' _ "$OUT"
-  check "summary: Raven creates the group and Server user (nothing by hand)" bash -c 'grep -q "nothing to create by hand" <<< "$1" && ! grep -q "Admin -> Groups" <<< "$1"' _ "$OUT"
+  check "summary names the console, p12 and Users routing" bash -c 'grep -q "https://fh.example.test:9100" <<< "$1" && grep -q fedhub-admin.p12 <<< "$1" && grep -q "Users routing" <<< "$1" && ! grep -q "Fed group" <<< "$1"' _ "$OUT"
+  check "summary: nothing is shared until users are routed" bash -c 'grep -q "Nothing is shared until users are routed" <<< "$1" && ! grep -q "Admin -> Groups" <<< "$1"' _ "$OUT"
   check "summary says connected" grep -q "Raven is connected to it" <<< "$OUT"
   # Federation policy: the hub's CA is a CA group in the active policy.
   local pol=$FEDHUB_ROOT/ui_generated_policy.json uid
