@@ -249,7 +249,7 @@ EOF
 }
 
 fh_main() {
-  local kind
+  local kind inner
   fh_parse_args "$@"
   fh_detect_backend
   # --check is read-only: no lock (it must work while update.sh holds it,
@@ -272,13 +272,21 @@ fh_main() {
   ARTIFACT=""
   if [ -n "$FH_ARTIFACT_ARG" ]; then
     ARTIFACT=$(fh_clean_path "$FH_ARTIFACT_ARG")
-    [ -f "$ARTIFACT" ] || die "no such file: $ARTIFACT"
+    [ -e "$ARTIFACT" ] || die "no such file: $ARTIFACT"
+    [ -f "$ARTIFACT" ] || [ -d "$ARTIFACT" ] || die "no such file: $ARTIFACT"
     ARTIFACT=$(readlink -f "$ARTIFACT")
   elif [ "$FH_RESUMABLE" != 1 ]; then
     fh_choose_artifact          # exits 2 when skipped
   fi
 
   if [ -n "$ARTIFACT" ]; then
+    # A folder, or a TAK.gov zip that holds the package: use what is inside.
+    if [ -d "$ARTIFACT" ] || [ "$(fh_artifact_kind "$ARTIFACT")" = wrapped ]; then
+      inner=$(fh_unwrap "$ARTIFACT" | tail -n 1) || inner=""
+      [ -n "$inner" ] || die "no Federation Hub .deb, .rpm or Docker release in $ARTIFACT"
+      echo "Using $inner (from $ARTIFACT)"
+      ARTIFACT=$inner
+    fi
     kind=$(fh_artifact_kind "$ARTIFACT")
     [ -n "$kind" ] || die "$ARTIFACT is not a Federation Hub .deb, .rpm or Docker release zip."
     fh_mode_for "$kind"

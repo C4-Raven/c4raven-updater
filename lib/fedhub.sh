@@ -189,8 +189,60 @@ names = zipfile.ZipFile(sys.argv[1]).namelist()
 ok = any(n.endswith("tak/version.txt") for n in names) and any(n.endswith("docker/Dockerfile.fedhub") for n in names)
 sys.exit(0 if ok else 1)
 PY
-      then echo zip; fi ;;
+      then echo zip
+      elif [ -n "$(fh_zip_inner "$f")" ]; then echo wrapped; fi ;;
   esac
+}
+
+# fh_zip_inner ZIP -> the name, inside ZIP, of the Federation Hub package it
+# wraps (TAK.gov ships some releases as a zip holding the .rpm/.deb, or the
+# Docker release zip): this family's package first, then the Docker zip, then
+# the other family's (so the message can say why it won't do). Empty: none.
+fh_zip_inner() {
+  python3 -I - "$1" "${DISTRO_FAMILY:-debian}" 2>/dev/null <<'PY'
+import sys, zipfile
+try:
+    names = [n for n in zipfile.ZipFile(sys.argv[1]).namelist() if not n.endswith("/")]
+except Exception:
+    sys.exit(0)
+low = lambda n: n.rsplit("/", 1)[-1].lower()
+fed = [n for n in names if "fed" in low(n) and "hub" in low(n)]
+rpm = [n for n in fed if low(n).endswith(".rpm")]
+deb = [n for n in fed if low(n).endswith(".deb")]
+zips = [n for n in fed if low(n).endswith(".zip")]
+order = (rpm + zips + deb) if sys.argv[2] == "rhel" else (deb + zips + rpm)
+if order:
+    print(order[0])
+PY
+}
+
+# fh_zip_list ZIP -> its first entries, for a message.
+fh_zip_list() {
+  python3 -I -c 'import sys, zipfile
+for n in zipfile.ZipFile(sys.argv[1]).namelist()[:12]: print("        " + n)' "$1" 2>/dev/null || true
+}
+
+# fh_unwrap PATH -> PATH, or for a zip that wraps the package, the package
+# unpacked into a new folder (readable by root and apt). A folder: the best
+# release inside it.
+fh_unwrap() {
+  local p=$1 inner dir found
+  if [ -d "$p" ]; then
+    found=$(find "$p" -maxdepth 3 -type f \( -iname '*fed*hub*.deb' -o -iname '*fed*hub*.rpm' -o -iname '*fed*hub*.zip' \) -print 2>/dev/null | fh_newest || true)
+    [ -n "$found" ] || return 1
+    p=$found
+  fi
+  if [ "$(fh_artifact_kind "$p")" = wrapped ]; then
+    inner=$(fh_zip_inner "$p")
+    dir=$(mktemp -d "${TMPDIR:-/var/tmp}/c4raven-fedhub.XXXXXXXX") || return 1
+    chmod 755 "$dir"
+    python3 -I -c 'import sys, zipfile, os, shutil
+z = zipfile.ZipFile(sys.argv[1]); out = os.path.join(sys.argv[3], os.path.basename(sys.argv[2]))
+with z.open(sys.argv[2]) as a, open(out, "wb") as b: shutil.copyfileobj(a, b)
+os.chmod(out, 0o644); print(out)' "$p" "$inner" "$dir" || return 1
+    return 0
+  fi
+  readlink -f "$p"
 }
 
 # fh_rpm_is_fedhub PATH LOWERCASE_NAME -- PATH is TAK.gov's takserver-fed-hub
@@ -220,8 +272,13 @@ fh_release_forms() {
 # current directory.
 fh_search_homes() {
   local h owner seen=" "
+  local extra=()
+  # Run as root without sudo (su -): the file is in someone's own Downloads.
+  if [ "$(id -u)" = 0 ] && [ -z "${SUDO_USER:-}" ]; then
+    for h in /home/*; do [ -d "$h/Downloads" ] && extra+=("$h"); done
+  fi
   for h in "$(fh_user_home)" "$HOME" \
-           "$(owner=$(stat -c %U . 2>/dev/null) && getent passwd "$owner" | cut -d: -f6)"; do
+           "$(owner=$(stat -c %U . 2>/dev/null) && getent passwd "$owner" | cut -d: -f6)" ${extra[@]+"${extra[@]}"}; do
     [ -n "$h" ] && [ -d "$h/Downloads" ] || continue
     case "$seen" in *" $h "*) continue ;; esac
     seen="$seen$h "
@@ -233,7 +290,7 @@ fh_search_homes() {
 fh_find_artifacts() {
   local h
   while IFS= read -r h; do
-    find "$h/Downloads" -maxdepth 3 -type f \( -iname '*fed*hub*.deb' -o -iname '*fed*hub*.rpm' -o -iname '*fed*hub*docker*.zip' \) -print 2>/dev/null || true
+    find "$h/Downloads" -maxdepth 3 -type f \( -iname '*fed*hub*.deb' -o -iname '*fed*hub*.rpm' -o -iname '*fed*hub*.zip' \) -print 2>/dev/null || true
   done < <(fh_search_homes)
 }
 
@@ -253,7 +310,9 @@ fh_pick_artifact() {
   [ -n "$all" ] || return 0
   if [ "$DISTRO_FAMILY" = rhel ]; then native=$(printf '%s\n' "$all" | grep -iE '\.rpm$' || true)
   else native=$(printf '%s\n' "$all" | grep -iE '\.deb$' || true); fi
-  zips=$(printf '%s\n' "$all" | grep -iE '\.zip$' || true)
+  # Only zips that are (or hold) a Federation Hub release, not its docs.
+  zips=$(printf '%s\n' "$all" | grep -iE '\.zip$' | while IFS= read -r z; do
+           [ -n "$(fh_artifact_kind "$z")" ] && printf '%s\n' "$z"; done || true)
   if [ -n "$native" ]; then pick=$native; else pick=$zips; fi
   [ -n "$pick" ] || return 0
   printf '%s\n' "$pick" | fh_newest
@@ -311,9 +370,9 @@ fh_choose_artifact() {
     wrong=$(fh_wrong_package)
     [ -z "$wrong" ] || echo "Note: $(fh_wrong_package_why "$wrong")." >&2
     if [ "$DISTRO_FAMILY" = rhel ]; then
-      echo "No Federation Hub release (takserver-fed-hub-*.noarch.rpm or *fedhub-docker*.zip) found in ~/Downloads." >&2
+      echo "No Federation Hub release (takserver-fed-hub-*.rpm, or a TAK.gov Federation Hub .zip) found in ~/Downloads." >&2
     else
-      echo "No Federation Hub release (takserver-fed-hub_*.deb or *fedhub-docker*.zip) found in ~/Downloads." >&2
+      echo "No Federation Hub release (takserver-fed-hub_*.deb, or a TAK.gov Federation Hub .zip) found in ~/Downloads." >&2
     fi
   fi
   while true; do
@@ -326,9 +385,24 @@ fh_choose_artifact() {
         echo "Federation Hub: skipped, and won't be offered again (run $FH_SELF --artifact PATH to install it later)."
         exit 2 ;;
     esac
+    if [ -d "$p" ]; then
+      found=$(fh_unwrap "$p" | tail -n 1) || found=""
+      if [ -z "$found" ]; then echo "    no Federation Hub file in the folder $p" >&2; continue; fi
+      echo "    found $found" >&2
+      p=$found
+    fi
     if [ ! -f "$p" ]; then echo "    no such file: $p" >&2; continue; fi
     kind=$(fh_artifact_kind "$p")
-    if [ -z "$kind" ]; then echo "    not a Federation Hub .deb, .rpm or Docker release zip: $p" >&2; continue; fi
+    if [ -z "$kind" ]; then
+      echo "    not a Federation Hub .deb, .rpm or Docker release zip: $p" >&2
+      case "$p" in *.zip|*.ZIP) echo "    It holds:" >&2; fh_zip_list "$p" >&2 ;; esac
+      continue
+    fi
+    if [ "$kind" = wrapped ]; then
+      p=$(fh_unwrap "$p" | tail -n 1) || { echo "    could not unpack $p" >&2; continue; }
+      echo "    unpacked $p" >&2
+      kind=$(fh_artifact_kind "$p")
+    fi
     if { [ "$kind" = deb ] && [ "$DISTRO_FAMILY" = rhel ]; } || { [ "$kind" = rpm ] && [ "$DISTRO_FAMILY" != rhel ]; }; then
       echo "    $(fh_wrong_package_why "$p")" >&2; continue
     fi
