@@ -879,6 +879,13 @@ nginx_harden() {
   bdir=/etc/nginx/raven-backups/$ts
   # shellcheck disable=SC2086  # space-separated name lists
   nomtls=$(nginx_real_files $NGINX_NO_MTLS_SITES)
+  # The MediaMTX TLS front ends (8322/1936) go through the same patcher: it
+  # adds proxy_bind 127.0.0.2, so streams pushed through them are not taken
+  # for Raven's own 127.0.0.1 publishers (which need no password).
+  for f in /etc/nginx/streams-available/mediamtx /etc/nginx/stream.d/mediamtx.conf; do
+    as_root test -f "$f" && nomtls=$(printf '%s\n%s' "$nomtls" "$(as_root readlink -f "$f")")
+  done
+  nomtls=$(printf '%s\n' "$nomtls" | awk 'NF && !seen[$0]++')
   # shellcheck disable=SC2086
   whep=$(nginx_real_files $NGINX_WHEP_SITES)
   if [ -z "$nomtls$whep" ]; then
@@ -898,7 +905,7 @@ nginx_harden() {
       while IFS= read -r f; do
         [ -n "$f" ] || continue
         # Dry run on a copy first, so only files that change get a backup.
-        n=$(as_root python3 -c 'import sys, runpy; m = runpy.run_path(sys.argv[1]); print(m["patch"](open(sys.argv[2]).read())[1])' "$patcher" "$f") || { warn "could not read $f"; continue; }
+        n=$(as_root python3 -c 'import sys, runpy; m = runpy.run_path(sys.argv[1]); print(m.get("patch_all", m["patch"])(open(sys.argv[2]).read())[1])' "$patcher" "$f") || { warn "could not read $f"; continue; }
         [ "$n" -gt 0 ] 2>/dev/null || continue
         backup_once "$f" || { warn "could not back up $f; left it unpatched"; continue; }
         out=$(as_root python3 "$patcher" "$f") || { warn "patching $f failed: $out"; continue; }
