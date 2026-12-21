@@ -23,7 +23,8 @@ re-run (a second run changes nothing):
 4. **Database**: stops the Raven services, runs `flask db upgrade` to the
    newest migration, then checks that the database revision equals the
    code's head.
-5. **config.yml** is left alone. Settings added in a release
+5. **config.yml** is left alone (apart from switching Meshtastic off, step
+   7). Settings added in a release
    (`RAVEN_CONNECTION_PROFILE_REQUIRE_AUTH` in 2.3.0) take the code's default
    while `config.yml` doesn't have them. Writing them in would also override
    an environment variable of the same name, which config.yml takes
@@ -48,7 +49,24 @@ re-run (a second run changes nothing):
    Each changed file is copied to `/etc/nginx/raven-backups/<time>/` first.
    Then `nginx -t` runs: if it passes nginx is reloaded, and if it fails
    every file is restored.
-7. **Restart and check**: restarts the services, waits for
+7. **Meshtastic** (removed in 2.5.29) is switched off on a server that had
+   it. Each step does nothing when its item is already gone:
+   - `RAVEN_ENABLE_MESHTASTIC: false` in `config.yml` (one line edited, a
+     backup next to it).
+   - RabbitMQ's `rabbitmq_mqtt` plugin off and the `mqtt.*` lines out of
+     `rabbitmq.conf` (backup next to it), in the running broker with no
+     restart. If the plugin can't be switched off, `rabbitmq.conf` is put
+     back.
+   - the nginx MQTTS stream on 8883 (`streams-available/rabbitmq` and its
+     link, or `stream.d/rabbitmq.conf`) removed, after a copy to
+     `/etc/nginx/raven-backups/<time>/`; `nginx -t`, reload, or put back if
+     nginx rejects it. Only a file that proxies to `127.0.0.1:1883` is
+     touched. `SKIP_NGINX=1` leaves nginx alone.
+   - 8883/tcp closed in firewalld or ufw, but only if the installers' record
+     of the ports Raven opened (`/var/lib/c4raven-server/firewall-opened`)
+     lists it. A rule you added yourself stays, and `RAVEN_OPEN_FIREWALL=false`
+     in `setup.conf` leaves the firewall alone.
+8. **Restart and check**: restarts the services, waits for
    `/api/health`, reports any unit that isn't active, the database revision
    and a summary of what changed.
 
@@ -82,7 +100,7 @@ in detection. On the `raven` layout every git, Poetry,
 yarn and flask step runs as the `raven` user, so file ownership stays the
 way the installer left it. A packaged install that sits on a detached
 commit is moved onto `main` when that loses nothing.
-**Offline installs** get only the config.yml and nginx fixes, because
+**Offline installs** get only the config.yml, nginx and Meshtastic fixes, because
 their code is upgraded by installing a newer offline bundle.
 
 On the `raven` layout, if the install never finished (no `raven.service`,
@@ -448,9 +466,9 @@ missing or broken:
 | schema | `flask db upgrade` to head, verified |
 | CA | `flask raven create-ca` / `issue-server-certificate` if the files are missing |
 | MediaMTX | binary, `mediamtx.yml`, the webhook token, `mediamtx.service` |
-| nginx | the `stream {}` block, `proxy_params`, the `raven_http` / `raven_https` / `raven_certificate_enrollment` sites and the `rabbitmq` / `mediamtx` streams (from c4raven-server-setup's templates), enabling them, the hardening fixes above, `nginx -t` |
+| nginx | the `stream {}` block, `proxy_params`, the `raven_http` / `raven_https` / `raven_certificate_enrollment` sites and the `mediamtx` stream (from c4raven-server-setup's templates), enabling them, the hardening fixes above, `nginx -t`; Meshtastic's old MQTTS stream is removed |
 | web UI | builds and deploys it when `index.html` is missing (`REBUILD_UI=1` forces it) |
-| RabbitMQ | plugins enabled first, then `rabbitmq.conf`; restarted only if that changed or it's down |
+| RabbitMQ | the HTTP auth plugin enabled first (Meshtastic's MQTT plugin switched off), then `rabbitmq.conf`; restarted only if that changed or it's down |
 | secrets file | `$RAVEN_HOME/.raven-secrets.env`, kept in step with `config.yml`'s database URI |
 | services | writes `raven` / `eud_handler` / `eud_handler_ssl` / `cot_parser` units that don't exist anywhere (packaged units are left alone), enables them and starts whatever isn't running |
 | admin | runs `seed_admin.py` (it only touches an account still on the default password) and tests that account's login |

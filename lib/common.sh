@@ -969,6 +969,190 @@ nginx_reload() {
   fi
 }
 
+# ---- Meshtastic, removed in 2.5.29 -----------------------------------------------
+# An install from before 2.5.29 may have Meshtastic on: RAVEN_ENABLE_MESHTASTIC
+# in config.yml, RabbitMQ's rabbitmq_mqtt plugin with its mqtt.* lines in
+# rabbitmq.conf, an nginx stream proxying 8883 (MQTTS) to 127.0.0.1:1883, and
+# 8883/tcp open in the firewall. meshtastic_retire switches all of it off; each
+# step checks first and does nothing when its item is already gone, so it is
+# safe on every run. MESH_ROOT re-roots /etc and /var/lib for the unit tests
+# (tests/meshtastic-retire-unit.sh); leave it unset.
+MESH_ROOT="${MESH_ROOT:-}"
+
+# meshtastic_config_off PYTHON CONFIG OWNER [ENV_FILE] -- RAVEN_ENABLE_MESHTASTIC
+# false in config.yml when it is on there, or when config.yml does not set it
+# and ENV_FILE (.raven-secrets.env, loaded first) turns it on. A text edit of
+# that one line (a backup first, re-parsed after), like config_drop_retired, so
+# comments and formatting stay. Prints what it changed.
+meshtastic_config_off() {
+  local py=$1 cfg=$2 owner=$3 envf=${4:-} envon=""
+  as_root test -f "$cfg" || return 0
+  if [ -n "$envf" ] && as_root grep -qsiE '^[[:space:]]*RAVEN_ENABLE_MESHTASTIC=["'\'']?(true|yes|on|1)' "$envf"; then
+    envon=1
+  fi
+  as_user "$owner" "$py" - "$cfg" "$envon" <<'PY'
+import os, re, shutil, sys, time, yaml
+path, envon = sys.argv[1], sys.argv[2] == "1"
+with open(path) as f:
+    text = f.read()
+conf = yaml.safe_load(text) or {}
+if not isinstance(conf, dict):
+    sys.exit(f"{path} is not a YAML mapping; not touching it")
+key = "RAVEN_ENABLE_MESHTASTIC"
+if key in conf:
+    if not conf[key] or str(conf[key]).lower() in ("false", "no", "off", "0"):
+        sys.exit(0)
+    lines = text.splitlines(keepends=True)
+    out = [re.sub(r"^RAVEN_ENABLE_MESHTASTIC:.*$", "RAVEN_ENABLE_MESHTASTIC: false", l.rstrip("\n")) + ("\n" if l.endswith("\n") else "")
+           if re.match(r"^RAVEN_ENABLE_MESHTASTIC:", l) else l for l in lines]
+    new = "".join(out)
+elif envon:
+    new = text + ("" if text.endswith("\n") or not text else "\n") + "RAVEN_ENABLE_MESHTASTIC: false\n"
+else:
+    sys.exit(0)
+after = yaml.safe_load(new) or {}
+want = dict(conf); want[key] = False
+if after != want:
+    sys.exit("config.yml did not re-parse as expected after the edit; left unchanged")
+shutil.copy2(path, f"{path}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
+tmp = f"{path}.tmp-{os.getpid()}"
+with open(tmp, "w") as f:
+    f.write(new)
+shutil.copymode(path, tmp)
+os.replace(tmp, path)
+print("RAVEN_ENABLE_MESHTASTIC: false")
+PY
+}
+
+# meshtastic_rabbit_off -- rabbitmq_mqtt off and the mqtt.* lines out of
+# rabbitmq.conf, together: RabbitMQ will not start on mqtt.* settings without
+# the plugin, and the plugin without them listens on every interface. The
+# running broker drops the plugin at once (no restart); with the broker down,
+# --offline. If neither works, rabbitmq.conf is put back as it was. Plugins
+# that need rabbitmq_mqtt (rabbitmq_web_mqtt) go off with it; nothing in Raven
+# uses them. 0 when done or nothing to do, 1 on failure (warned).
+meshtastic_rabbit_off() {
+  local conf="$MESH_ROOT/etc/rabbitmq/rabbitmq.conf" plugins="$MESH_ROOT/etc/rabbitmq/enabled_plugins" bak="" dir="" d
+  as_root grep -qsw rabbitmq_mqtt "$plugins" || return 0
+  as_root sh -c 'command -v rabbitmq-plugins' >/dev/null 2>&1 || { warn "rabbitmq_mqtt is listed in $plugins but rabbitmq-plugins is not installed; left as it is"; return 1; }
+  if as_root grep -qsE '^[[:space:]]*mqtt\.' "$conf"; then
+    bak="$conf.bak-$(date +%Y%m%d-%H%M%S)"
+    if ! { as_root cp -a "$conf" "$bak" && as_root sed -i '/^[[:space:]]*mqtt\./d' "$conf"; }; then
+      as_root cp -a "$bak" "$conf" 2>/dev/null || true
+      warn "could not edit $conf, so RabbitMQ's MQTT plugin (Meshtastic) was left on"
+      return 1
+    fi
+  fi
+  # shellcheck disable=SC2012  # version-sorted dirs; the paths have no spaces
+  for d in $(ls -d "$MESH_ROOT"/usr/lib/rabbitmq/lib/rabbitmq_server-*/plugins 2>/dev/null | sort -rV); do
+    if compgen -G "$d/rabbitmq_auth_backend_http-*" >/dev/null; then dir=$d; break; fi
+  done
+  if as_root env ${dir:+RABBITMQ_PLUGINS_DIR="$dir"} rabbitmq-plugins disable rabbitmq_mqtt >/dev/null 2>&1; then
+    fixed "RabbitMQ: switched off the MQTT plugin (Meshtastic is no longer part of Raven)${bak:+; rabbitmq.conf backup $bak}"
+  elif as_root env ${dir:+RABBITMQ_PLUGINS_DIR="$dir"} rabbitmq-plugins disable --offline rabbitmq_mqtt; then
+    fixed "RabbitMQ: switched off the MQTT plugin, from its next start (the broker is not running)${bak:+; rabbitmq.conf backup $bak}"
+  else
+    [ -z "$bak" ] || as_root cp -a "$bak" "$conf"
+    warn "rabbitmq-plugins could not switch off rabbitmq_mqtt (above); rabbitmq.conf left as it was"
+    return 1
+  fi
+}
+
+# meshtastic_nginx_off -- remove the MQTTS stream (Debian streams-available/
+# rabbitmq + its streams-enabled link, EL stream.d/rabbitmq.conf). Only a file
+# that proxies to 127.0.0.1:1883 is Raven's; anything else stays. The file is
+# first copied to /etc/nginx/raven-backups/<time>/ (outside nginx's include
+# globs), then nginx -t: reload on success, put everything back on failure.
+meshtastic_nginx_off() {
+  local ts bdir f en removed=() links=()
+  ts=$(date +%Y%m%d-%H%M%S)
+  bdir="$MESH_ROOT/etc/nginx/raven-backups/$ts"
+  en="$MESH_ROOT/etc/nginx/streams-enabled/rabbitmq"
+  for f in "$MESH_ROOT/etc/nginx/streams-available/rabbitmq" "$MESH_ROOT/etc/nginx/stream.d/rabbitmq.conf"; do
+    as_root test -f "$f" || continue
+    as_root grep -qs 'proxy_pass[[:space:]]*127\.0\.0\.1:1883' "$f" || continue
+    if ! { as_root mkdir -p "$bdir" && as_root cp -a "$f" "$bdir/"; }; then
+      warn "could not back up $f; the MQTTS stream was left in place"; return 1
+    fi
+    case "$f" in */streams-available/*)
+      if as_root test -L "$en"; then links+=("$en"); as_root rm -f "$en"; fi ;;
+    esac
+    as_root rm -f "$f"
+    removed+=("$f")
+  done
+  # A link left pointing at nothing would stop nginx loading its config.
+  if as_root test -L "$en" && ! as_root test -e "$en"; then as_root rm -f "$en"; fi
+  [ "${#removed[@]}" -gt 0 ] || return 0
+  if ! command -v nginx >/dev/null 2>&1 && ! as_root test -x /usr/sbin/nginx; then
+    fixed "nginx: removed the MQTTS stream on 8883 (Meshtastic; copy in $bdir)"
+    return 0
+  fi
+  if as_root nginx -t >/dev/null 2>&1; then
+    nginx_reload
+    fixed "nginx: removed the MQTTS stream on 8883 (Meshtastic; copy in $bdir)"
+  else
+    as_root nginx -t || true
+    for f in "${removed[@]}"; do as_root cp -a "$bdir/$(basename "$f")" "$f"; done
+    for f in "${links[@]}"; do as_root ln -sf "$MESH_ROOT/etc/nginx/streams-available/rabbitmq" "$f"; done
+    warn "nginx -t failed without the MQTTS stream, so it was put back (nginx is as it was; copy in $bdir)"
+    return 1
+  fi
+}
+
+# meshtastic_firewall_off -- close 8883/tcp, but only when the installers'
+# record of the ports Raven opened (RAVEN_FIREWALL_RECORD, as in
+# c4raven-server-setup's lib/distro.sh) lists it: a rule an admin added for
+# something of their own stays, and so does every rule on a server with no
+# record. firewalld or ufw, only when running; the port leaves the record once
+# it is shut, so a firewall that is down now is dealt with by a later run.
+# RAVEN_OPEN_FIREWALL=false in setup.conf (the admin manages the firewall)
+# leaves it alone, as it does the openings.
+meshtastic_firewall_off() {
+  local rec="${RAVEN_FIREWALL_RECORD:-$MESH_ROOT/var/lib/c4raven-server/firewall-opened}" p=8883/tcp st shut=0 left
+  as_root grep -qsi '^RAVEN_OPEN_FIREWALL=false' "$MESH_ROOT/etc/c4raven-server/setup.conf" && return 0
+  as_root test -f "$rec" || return 0
+  as_root grep -qxF "$p" "$rec" || return 0
+  if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+    if ! as_root firewall-cmd --permanent --query-port="$p" >/dev/null 2>&1; then
+      shut=1
+    elif as_root firewall-cmd --permanent --remove-port="$p" >/dev/null; then
+      as_root firewall-cmd --reload >/dev/null || true
+      shut=1; fixed "firewall: closed $p (Meshtastic's MQTTS, no longer used)"
+    fi
+  elif command -v ufw >/dev/null 2>&1; then
+    st=$(as_root ufw status 2>/dev/null) || st=""
+    case "$st" in
+      "Status: active"*)
+        if ! grep -qE "^${p}[[:space:]].*ALLOW" <<< "$st"; then
+          shut=1
+        elif as_root ufw delete allow "$p" >/dev/null; then
+          shut=1; fixed "firewall: closed $p (Meshtastic's MQTTS, no longer used)"
+        fi
+        ;;
+    esac
+  fi
+  [ "$shut" = 1 ] || return 0
+  left=$(as_root grep -vxF "$p" "$rec" || true)
+  printf '%s' "${left:+$left$'\n'}" | as_root sh -c 'cat > "$1"' sh "$rec" || warn "could not update $rec"
+  return 0
+}
+
+# meshtastic_retire PYTHON CONFIG OWNER [ENV_FILE] -- all four. Never fails the
+# update: a step that fails warns and the next one runs. SKIP_NGINX=1 leaves
+# nginx alone.
+meshtastic_retire() {
+  local out
+  if out=$(meshtastic_config_off "$@"); then
+    [ -z "$out" ] || fixed "config.yml: $out (Meshtastic was removed in 2.5.29)"
+  else
+    warn "could not switch Meshtastic off in config.yml (above)"
+  fi
+  meshtastic_rabbit_off || true
+  [ "${SKIP_NGINX:-0}" = 1 ] || meshtastic_nginx_off || true
+  meshtastic_firewall_off || true
+  return 0
+}
+
 # ---- database -------------------------------------------------------------------
 # flask_cmd OWNER VENV DATA_DIR WORKDIR ARGS...  -- the app's own CLI (create_app
 # in CLI mode reads config.yml for the database URI).

@@ -280,6 +280,10 @@ fi
 if out=$(config_drop_retired "$PY" "$CFG" "$APP_USER"); then
   [[ -n "$out" ]] && fixed "config.yml: removed the retired default of $out"
 fi
+# Meshtastic was removed in 2.5.29.
+if out=$(meshtastic_config_off "$PY" "$CFG" "$APP_USER" "$APP_HOME/.raven-secrets.env"); then
+  [[ -n "$out" ]] && fixed "config.yml: $out (Meshtastic was removed in 2.5.29)"
+fi
 
 # ---- 3. certificate authority ----------------------------------------------------------
 log "Certificate authority"
@@ -395,15 +399,16 @@ for s in raven_http raven_https raven_certificate_enrollment; do
     as_root ln -sf "$f" "$NGINX_SITES_ENABLED_DIR/"; NGINX_CHANGED=1; fixed "enabled nginx site $s"
   fi
 done
-for s in rabbitmq mediamtx; do
-  f="$(nginx_stream_file "$s")"
-  if ! as_root test -f "$f"; then
-    fetch "nginx_configs/$s" "$f" && subst_certs "$f" && { NGINX_CHANGED=1; fixed "restored nginx stream $s"; }
-  fi
-  if [[ -n "$NGINX_STREAMS_ENABLED_DIR" ]] && ! as_root test -e "$NGINX_STREAMS_ENABLED_DIR/$s"; then
-    as_root ln -sf "$f" "$NGINX_STREAMS_ENABLED_DIR/"; NGINX_CHANGED=1; fixed "enabled nginx stream $s"
-  fi
-done
+f="$(nginx_stream_file mediamtx)"
+if ! as_root test -f "$f"; then
+  fetch "nginx_configs/mediamtx" "$f" && subst_certs "$f" && { NGINX_CHANGED=1; fixed "restored nginx stream mediamtx"; }
+fi
+if [[ -n "$NGINX_STREAMS_ENABLED_DIR" ]] && ! as_root test -e "$NGINX_STREAMS_ENABLED_DIR/mediamtx"; then
+  as_root ln -sf "$f" "$NGINX_STREAMS_ENABLED_DIR/"; NGINX_CHANGED=1; fixed "enabled nginx stream mediamtx"
+fi
+# Meshtastic's MQTTS stream (8883), from before 2.5.29: removed, with its own
+# nginx -t (meshtastic_nginx_off in lib/common.sh).
+meshtastic_nginx_off || true
 # Debian's welcome page would answer port 80 instead of raven_http.
 [[ -n "$NGINX_SITES_ENABLED_DIR" ]] && as_root test -e "$NGINX_SITES_ENABLED_DIR/default" \
   && { as_root rm -f "$NGINX_SITES_ENABLED_DIR/default"; NGINX_CHANGED=1; fixed "disabled the distro's default nginx site"; }
@@ -419,9 +424,11 @@ el_setup 'nginx_disable_default_site
   selinux_fixup; selinux_label_like_opt "$(dirname "$APP_HOME")"; selinux_fix_certs "$DATA_DIR/ca"' || true
 [[ "$(as_root cksum "$NGINX_CONF")" == "$nginx_conf_was" ]] || { NGINX_CHANGED=1; fixed "disabled the distro's default nginx site"; }
 if ! as_root grep -qsi '^RAVEN_OPEN_FIREWALL=false' /etc/c4raven-server/setup.conf; then
-  el_setup 'firewall_open 80/tcp 443/tcp 8080/tcp 8443/tcp 8446/tcp 8322/tcp 1936/tcp 8883/tcp \
+  el_setup 'firewall_open 80/tcp 443/tcp 8080/tcp 8443/tcp 8446/tcp 8322/tcp 1936/tcp \
               8554/tcp 1935/tcp 8189/udp 8890/udp 8089/tcp' || true
 fi
+# 8883/tcp (Meshtastic's MQTTS) was opened by releases before 2.5.29.
+meshtastic_firewall_off || true
 nginx_harden || true
 if as_root nginx -t >/dev/null 2>&1; then
   if [[ "$HAS_SYSTEMD" == 1 ]]; then
@@ -469,11 +476,11 @@ else
 fi
 
 # ---- 7. RabbitMQ ---------------------------------------------------------------------------
-# The plugins must be enabled BEFORE rabbitmq.conf names their settings:
+# The plugin must be enabled BEFORE rabbitmq.conf names its settings:
 # RabbitMQ refuses to start on settings it has no schema for.
 log "RabbitMQ"
-# Find the directory holding the broker's bundled plugins (rabbitmq_mqtt and
-# rabbitmq_auth_backend_http ship with rabbitmq-server) and hand it to
+# Find the directory holding the broker's bundled plugins
+# (rabbitmq_auth_backend_http ships with rabbitmq-server) and hand it to
 # rabbitmq-plugins explicitly as RABBITMQ_PLUGINS_DIR, which wins over
 # anything in rabbitmq-env.conf. Earlier installers pinned PLUGINS_DIR there
 # to rabbitmq_server-<ver>/plugins with <ver> taken from rabbitmqadmin, which
@@ -494,7 +501,7 @@ rabbit_plugins_dir() {
   # shellcheck disable=SC2012  # version-sorted dirs; the paths have no spaces
   for d in "/usr/lib/rabbitmq/lib/rabbitmq_server-$v/plugins" \
            $(ls -d /usr/lib/rabbitmq/lib/rabbitmq_server-*/plugins 2>/dev/null | sort -rV); do
-    if compgen -G "$d/rabbitmq_mqtt-*" >/dev/null && compgen -G "$d/rabbitmq_auth_backend_http-*" >/dev/null; then
+    if compgen -G "$d/rabbitmq_auth_backend_http-*" >/dev/null; then
       printf '%s' "$d"; return 0
     fi
   done
@@ -551,16 +558,17 @@ if [ -z "$RABBIT_PLUGINS_DIR" ]; then
 fi
 if [ -z "$RABBIT_PLUGINS_DIR" ]; then
   rabbit_diagnostics
-  die "RabbitMQ's plugin files are missing: no /usr/lib/rabbitmq/lib/rabbitmq_server-*/plugins holds rabbitmq_mqtt. Reinstall it (sudo apt-get install --reinstall rabbitmq-server, or dnf reinstall rabbitmq-server) and re-run."
+  die "RabbitMQ's plugin files are missing: no /usr/lib/rabbitmq/lib/rabbitmq_server-*/plugins holds rabbitmq_auth_backend_http. Reinstall it (sudo apt-get install --reinstall rabbitmq-server, or dnf reinstall rabbitmq-server) and re-run."
 fi
-if ! as_root env RABBITMQ_PLUGINS_DIR="$RABBIT_PLUGINS_DIR" rabbitmq-plugins enable --offline rabbitmq_mqtt rabbitmq_auth_backend_http; then
+if ! as_root env RABBITMQ_PLUGINS_DIR="$RABBIT_PLUGINS_DIR" rabbitmq-plugins enable --offline rabbitmq_auth_backend_http; then
   rabbit_diagnostics
-  die "rabbitmq-plugins could not enable rabbitmq_mqtt / rabbitmq_auth_backend_http (output and diagnostics above)."
+  die "rabbitmq-plugins could not enable rabbitmq_auth_backend_http (output and diagnostics above)."
 fi
+# Meshtastic (before 2.5.29) enabled rabbitmq_mqtt: off, with its mqtt.*
+# lines, before the rabbitmq.conf below can be written without them.
+meshtastic_rabbit_off || die "RabbitMQ's MQTT plugin (Meshtastic, removed in 2.5.29) could not be switched off (above)."
 want="$(mktemp)"
 cat > "$want" <<'EOF'
-mqtt.listeners.tcp.default = 1883
-
 auth_backends.1 = internal
 auth_backends.2 = http
 auth_http.http_method   = post
@@ -579,7 +587,7 @@ RABBIT_RESTART=0
 # Rewrite only when a setting Raven needs is absent, so an admin's own
 # additions to rabbitmq.conf survive.
 need_conf=0
-for k in mqtt.listeners.tcp.default auth_backends.2 auth_http.user_path auth_http.topic_path; do
+for k in auth_backends.2 auth_http.user_path auth_http.topic_path; do
   as_root grep -qs "^$k" /etc/rabbitmq/rabbitmq.conf || need_conf=1
 done
 [[ "$RABBIT_MAJOR" -ge 4 ]] && ! as_root grep -qs '^deprecated_features.permit.transient_nonexcl_queues' /etc/rabbitmq/rabbitmq.conf && need_conf=1
@@ -607,7 +615,7 @@ if [[ "$HAS_SYSTEMD" == 1 ]]; then
 elif [[ "$RABBIT_RESTART" == 1 ]]; then
   MANUAL_RESTARTS+=("$RABBIT_SERVICE")
 fi
-ok "RabbitMQ has MQTT and HTTP auth configured"
+ok "RabbitMQ has HTTP auth configured"
 
 # ---- 8. secrets file -------------------------------------------------------------------------
 log "Secrets file"

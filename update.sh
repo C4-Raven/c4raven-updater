@@ -10,10 +10,13 @@
 #   4. stops the Raven services, runs the database migrations to head and
 #      checks the database really is at head
 #   5. leaves config.yml alone (new settings use the code's defaults; see
-#      NEW_CONFIG_KEYS in lib/common.sh), fills in MediaMTX's token if missing,
+#      NEW_CONFIG_KEYS in lib/common.sh; Meshtastic is switched off in
+#      step 6), fills in MediaMTX's token if missing,
 #      makes the log files belong to the service user
 #   6. applies the current nginx template fixes to the existing site files
-#      (backup, nginx -t, roll back on failure)
+#      (backup, nginx -t, roll back on failure), and switches off Meshtastic
+#      (removed in 2.5.29): config.yml, RabbitMQ's MQTT plugin, the nginx
+#      MQTTS stream on 8883, and 8883 in the firewall if Raven opened it
 #   7. starts everything again, health-checks it and prints a summary
 #   8. checks Federation Hub (install-fedhub.sh --check): offers to install
 #      it when missing, reconnects Raven when needed (legacy layout: report only)
@@ -172,6 +175,7 @@ if [[ "$LAYOUT" == offline ]]; then
     out=$(config_drop_retired "$PYTHON" "$RAVEN_DATA_DIR/config.yml" "$APP_OWNER") || warn "could not remove retired settings from config.yml"
     [[ -n "${out:-}" ]] && fixed "config.yml: removed the retired default of $out"
     [[ "$SKIP_NGINX" == 1 ]] || { setup_repo_pin_venv "$PYTHON" "$APP_OWNER"; nginx_harden || true; }
+    meshtastic_retire "$PYTHON" "$RAVEN_DATA_DIR/config.yml" "$APP_OWNER" "$RAVEN_HOME/.raven-secrets.env"
     export RAVEN_USER="$APP_OWNER" RAVEN_HOME RAVEN_DATA_DIR RAVEN_VENV
     fedhub_section offline
     echo
@@ -439,6 +443,12 @@ if [[ "$SKIP_NGINX" != 1 ]]; then
     setup_repo_pin_checkout "$SERVER_SRC_DIR" "$APP_OWNER"
     nginx_harden || true
 fi
+
+# ---- Meshtastic (removed in 2.5.29) ------------------------------------------------
+log "Meshtastic (removed in 2.5.29)"
+MESH_ENV="$RAVEN_HOME/.raven-secrets.env"
+[[ "$LAYOUT" == legacy ]] && MESH_ENV=""
+meshtastic_retire "$PYTHON" "$RAVEN_DATA_DIR/config.yml" "$APP_OWNER" "$MESH_ENV"
 
 fix_log_ownership "$APP_OWNER" "$RAVEN_DATA_DIR/logs" "$MAIN_LOG" || true
 
