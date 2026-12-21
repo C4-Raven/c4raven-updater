@@ -44,6 +44,11 @@ re-run (a second run changes nothing):
      c4raven-server-setup's own `lib/nginx_clear_ssl_cert.py`, fetched from
      `SETUP_REPO_RAW`, so the installer and the updater patch the same way.
      If that file can't be fetched, the fix is skipped and the run warns.
+     The same patcher applies its other fixes too, such as not logging
+     `/oauth` requests.
+   - the MediaMTX TLS front ends (8322 and 1936) get `proxy_bind 127.0.0.2`,
+     so video pushed through them is never taken for Raven's own local
+     publishers, which need no password.
    - the WHEP follow-up location matches stream paths with slashes.
 
    Each changed file is copied to `/etc/nginx/raven-backups/<time>/` first.
@@ -228,6 +233,7 @@ from your TAK.gov account:
 | `takserver-fed-hub_<version>_all.deb` | Ubuntu / Debian (preferred there) |
 | `takserver-fed-hub-<version>.noarch.rpm` | Rocky / Alma / RHEL 9 (preferred there) |
 | the Federation Hub Docker release, a `.zip` with `fed`, `hub` and `docker` in its name | Ubuntu / Debian, or Rocky / Alma / RHEL 9 |
+| `takserver-fed-hub_<version>_all.zip`, TAK.gov's zip around the package | Ubuntu / Debian: the installer takes the `.deb` out of it (a zip around the `.rpm` works the same way on Rocky) |
 
 Copy it to the Raven server, into `~/Downloads` of the user you will run
 the installer as (a subfolder is fine). It is then found without you
@@ -238,13 +244,19 @@ is used before the Docker `.zip`. The `.deb` can't be installed on Rocky and
 the `.rpm` can't be installed on Ubuntu; the installer says so and asks for
 the right file.
 
+Federation Hub **5.8 and 5.9** both work. 5.8 runs on Java 17 and 5.9 on
+Java 25: the installer reads which Java the hub's jars were built for,
+installs it if it is missing and makes it the default `java` (the hub's
+scripts run plain `java`).
+
 Not supported: the `.deb` on Debian 13 (it needs OpenJDK 17, which Debian
 13 does not ship; use the Docker `.zip`), and Debian on ARM (MongoDB only
 publishes amd64 packages for Debian).
 
 #### The `.rpm` on Rocky / Alma / RHEL 9
 
-It installs the same way as the `.deb`: Java 17 (`java-17-openjdk-headless`),
+It installs the same way as the `.deb`: the Java the hub needs
+(`java-17-openjdk-headless` for 5.8, `java-25-openjdk-headless` for 5.9),
 MongoDB 8.0 from MongoDB's own repository
 (`/etc/yum.repos.d/mongodb-org-8.0.repo`, signed with MongoDB's key, which is
 checked against a fixed fingerprint before it is trusted), the package through
@@ -330,8 +342,8 @@ At most three, and only the first time:
 | Question | What to answer |
 |----------|----------------|
 | `Found a Federation Hub release: ... Use it? [Y/n]` | Enter, if that is the file you want. |
-| `Path to the Federation Hub .deb or Docker .zip (Enter to skip, 'never' to stop asking)` (`.rpm` on Rocky / Alma / RHEL) | Shown only when no file was found. Give the full path. Enter skips Federation Hub for now. `never` stops `update.sh` and `finish-install.sh` offering it again. |
-| `Host name or IP clients and Raven will use for Federation Hub [192.168.x.x]` | See below. |
+| `Path to the Federation Hub .deb or Docker .zip (Enter to skip, 'never' to stop asking): ` (`.rpm or Docker .zip` on Rocky / Alma / RHEL) | Shown only when no file was found. Give the full path. Enter skips Federation Hub for now. `never` stops `update.sh` and `finish-install.sh` offering it again. |
+| `Host name or IP clients and Raven will use for Federation Hub [192.0.2.10]` (this server's address) | See below. |
 
 **The host question.** The hub's server certificate is issued for exactly
 one name. Raven and every partner TAK server must connect using that exact
@@ -342,8 +354,8 @@ Raven was installed without a domain name; otherwise the domain is used.
   accept the address shown, which is this server's LAN IP. Make sure that
   IP will not change: give the server a static IP or a DHCP reservation.
 - **Partners connect over the internet:** type the public DNS name that
-  points at this server, e.g. `tak.example.org`. A private address such as
-  `192.168.x.x` is not reachable from outside.
+  points at this server, e.g. `tak.example.org`. A private LAN address is
+  not reachable from outside.
 
 The answer is remembered, so later runs (and `install.sh`, `update.sh`)
 keep it. To change it later, run `./install-fedhub.sh --host NEW_NAME`.
@@ -377,8 +389,18 @@ It prints a summary like this:
   Mode:            deb (version 5.8-RELEASE92)
   Host:            <your hub host>  (the server certificate is issued for this name)
   Admin console:   https://<your hub host>:9100  (log in with the fedhub-admin.p12 client certificate)
-  Admin cert:      .../fedhub-admin.p12  (copy it off securely: it holds a private key)
+  Admin cert:      .../fedhub-admin.p12  (copy it off securely: it holds a private key);
+                   Raven's admins can also download it, with its password, from Raven
   Passwords:       .../.fedhub-cert-passwords
+                   the .p12 import password is PASS in that file: sudo cat .../.fedhub-cert-passwords
+  Raven:           .../config.yml (RAVEN_FEDHUB_*), certificates in .../data/fedhub,
+                   fedhub_bridge.service
+  Policy:          the hub's CA (C4Raven-FedHub-CA) is a CA group in the active
+                   federation policy (...);
+                   add partner CAs and rules in the admin console
+
+Nothing is shared until users are routed: in Raven's web UI, open
+Federation Hub > Users routing and tick the users each partner server gets.
 ```
 
 - **Admin console:** import `fedhub-admin.p12` into your browser's
@@ -386,8 +408,10 @@ It prints a summary like this:
   `sudo cat` the path shown), then open `https://HOST:9100`. Raven admins
   can also download the `.p12` and its password from Raven's Federation
   Hub page, after a 2FA check.
-- Raven creates the federation group (`Fed group`) and the `Server` user
-  on its own. You do not need to make them.
+- **Route users.** Since Raven 2.5.27 nothing is shared with a partner
+  until you route users to it: open **Federation Hub** > **Users routing**,
+  tick local users and click **Add selected** on the partner's card. The
+  old `Fed group` no longer federates.
 - To federate with another Raven, or a TAK Server that runs its own TAK
   Federation Hub, open Raven's
   **Federation Hub** page and click **Connect a server**: it walks you

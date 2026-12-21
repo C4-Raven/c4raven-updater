@@ -6,44 +6,50 @@
   </picture>
 </p>
 
-<h3 align="center">Update your C4 Raven server in one command</h3>
+<h3 align="center">Update and repair your C4 Raven server in one command</h3>
 
 <p align="center">
-  <a href="https://c4raven.net"><img src="https://img.shields.io/badge/website-c4raven.net-1f2937?style=flat-square" alt="Website"></a>
+  <a href="https://c4-raven.github.io"><img src="https://img.shields.io/badge/docs-c4--raven.github.io-1f2937?style=flat-square" alt="Docs"></a>
   <a href="https://discord.gg/CxwzMQChP3"><img src="https://img.shields.io/badge/Discord-join%20the%20chat-5865F2?style=flat-square&logo=discord&logoColor=white" alt="Discord"></a>
-  <a href="https://www.instagram.com/c4ravenofficial/"><img src="https://img.shields.io/badge/Instagram-c4ravenofficial-E4405F?style=flat-square&logo=instagram&logoColor=white" alt="Instagram"></a>
+  <img src="https://img.shields.io/badge/Ubuntu-24.04%20%7C%2025.10%20%7C%2026.04-E95420?style=flat-square&logo=ubuntu&logoColor=white" alt="Ubuntu 24.04 | 25.10 | 26.04">
+  <img src="https://img.shields.io/badge/Rocky%20Linux-9-10B981?style=flat-square&logo=rockylinux&logoColor=white" alt="Rocky Linux 9">
+  <img src="https://img.shields.io/badge/Raven-2.5.29-0b5394?style=flat-square" alt="Raven 2.5.29">
+</p>
+
+<p align="center">
+  <a href="#update"><strong>Update</strong></a> ·
+  <a href="#what-an-update-does"><strong>What it does</strong></a> ·
+  <a href="#federation-hub"><strong>Federation Hub</strong></a> ·
+  <a href="#if-something-is-broken"><strong>Repair</strong></a> ·
+  <a href="docs/details.md"><strong>Details</strong></a> ·
+  <a href="https://c4-raven.github.io"><strong>Docs site</strong></a> ·
+  <a href="https://discord.gg/CxwzMQChP3"><strong>Discord</strong></a>
 </p>
 
 ---
 
 # C4 Raven updater
 
-Brings an existing Raven server up to the latest
+Brings an existing [C4 Raven](https://github.com/C4-Raven/c4raven-server-setup)
+TAK server up to the latest
 [c4raven-server](https://github.com/C4-Raven/c4raven-server) and
-[c4raven-ui](https://github.com/C4-Raven/c4raven-ui), without losing your
-data. Every run backs up the database, data, web UI and nginx config first,
-and it is safe to run again.
+[C4 Raven UI](https://github.com/C4-Raven/c4raven-ui), without losing your
+data. It also holds the scripts that repair a broken install and add
+Federation Hub. Every update backs up first, and every script is safe to
+run again.
 
-> [!TIP]
-> **Looking for the guides and support?** The User Guide, the Technical
-> Documentation, the other supporting documents and help are all in our
-> [Discord server](https://discord.gg/CxwzMQChP3).
-
-> [!TIP]
-> **Want Federation Hub** (to link this server to other TAK servers)?
-> Download `takserver-fed-hub_<version>_all.deb` (Ubuntu / Debian),
-> `takserver-fed-hub-<version>.noarch.rpm` (Rocky / Alma / RHEL 9), or the
-> Federation Hub Docker `.zip` from your [TAK.gov](https://tak.gov) account into
-> **`~/Downloads`**, then run `./install-fedhub.sh`
-> ([more](#federation-hub)).
+Raven's installer already put a copy on your server. You don't need to
+install anything.
 
 ## Update
 
-As your normal sudo-capable user (not `root`, not `raven`):
+As your normal sudo user (not `root`, not `raven`):
 
-```
-cd ~/c4raven-updater && git pull --ff-only && ./update.sh
-```
+| Raven installed with | Run |
+| --- | --- |
+| `install.sh` or the `.deb` (Ubuntu) | `cd ~/c4raven-updater && git pull --ff-only && ./update.sh` |
+| The Rocky / RHEL 9 downloads | `c4raven-update` |
+| An offline bundle | Install the newer offline bundle. Running the updater as well applies only the config, nginx and Meshtastic fixes. |
 
 No `~/c4raven-updater` yet? Get it first:
 
@@ -51,15 +57,49 @@ No `~/c4raven-updater` yet? Get it first:
 git clone https://github.com/C4-Raven/c4raven-updater.git ~/c4raven-updater
 ```
 
-It works out which kind of install you have (`install.sh`, `.deb`, `.rpm`,
-offline or the older single-user layout) by itself, then updates the
-backend and web UI, runs the database migrations, restarts the services and
-checks the server came back healthy. It never drops the database, deletes
-your data or edits `config.yml`.
+On Rocky, running the Raven install command again also works: it installs
+a newer release when there is one, and otherwise runs `c4raven-update`.
+`c4raven-update` offers to update itself first when GitHub has a newer
+copy.
+
+## What an update does
+
+It works out which kind of install you have by itself (`install.sh`,
+`.deb`, `.rpm`, offline, or the older single-user layout), then:
+
+1. **Backs up** the database, the data folder (config, certificates,
+   uploads), the web UI and the nginx config to `~/backups/update-<time>/`.
+   If the database backup fails, it stops before changing anything.
+2. **Updates the backend and the web UI**, and rebuilds the UI only when it
+   changed.
+3. **Migrates the database** to the new version and checks it got there.
+4. **Applies the current nginx security fixes** to your existing site
+   files, tests them with `nginx -t`, and puts them back if the test fails.
+5. **Switches Meshtastic off** (removed in Raven 2.5.29) on a server that
+   had it: the setting, RabbitMQ's MQTT plugin, the nginx MQTTS stream and
+   the 8883 firewall rule Raven opened. Each part is backed up first.
+6. **Restarts the services**, waits until the server answers, and prints a
+   summary of what changed.
+7. **Checks Federation Hub**, offers to install it when it is missing, and
+   reconnects Raven to it when needed.
+
+It never drops the database, never deletes your data, and never merges
+over local changes in the source folders. Network steps are retried, and
+two runs can't overlap.
+[Every step in full](docs/details.md#what-this-does).
 
 ## Federation Hub
 
-Put the TAK.gov download in `~/Downloads`, then:
+Federation Hub links this server to other TAK servers. Download it from
+your [TAK.gov](https://tak.gov) account into **`~/Downloads`**:
+
+| TAK.gov file | Use it on |
+| --- | --- |
+| `takserver-fed-hub_<version>_all.deb` (or TAK.gov's `_all.zip` around it) | Ubuntu |
+| `takserver-fed-hub-<version>.noarch.rpm` | Rocky / Alma / RHEL 9 |
+| the Federation Hub Docker `.zip` | either (Docker or Podman) |
+
+Then:
 
 ```
 cd ~/c4raven-updater && git pull --ff-only
@@ -67,30 +107,48 @@ cd ~/c4raven-updater && git pull --ff-only
 ./install-fedhub.sh --check    # later: is it installed and connected?
 ```
 
-It asks at most three questions and sets up the hub, its certificates and
-Raven's connection to it. Then open Raven's **Federation Hub** page and
-click **Connect a server**.
+On the Rocky downloads, run
+`bash /usr/local/lib/c4raven-updater/install-fedhub.sh`.
+
+Federation Hub 5.8 and 5.9 both work: it installs the Java each one needs
+(17 or 25), MongoDB 8 (or 4.4 on a CPU without AVX), the hub's own CA and
+certificates, its service, the firewall ports and Raven's connection to it.
+It asks at most three questions. Then open Raven's **Federation Hub** page,
+click **Connect a server**, and route users to the partner on the
+**Users routing** tab: nothing is shared until you do.
+
+No internet? Use the
+[offline Federation Hub bundle](https://github.com/C4-Raven/federation-hub-setup#install-with-no-internet).
 [Every question and what to answer](docs/details.md#federation-hub).
 
 ## If something is broken
 
 | Problem | Run |
 | --- | --- |
-| The install stopped partway (`Unit raven.service not found`, can't log in) | `./finish-install.sh` repairs only what is missing |
+| The install stopped partway (`Unit raven.service not found`, can't log in) | `./finish-install.sh` repairs only what is missing ([details](docs/details.md#finishing-a-half-done-install)) |
 | The web UI won't log in | `./diagnose-login.sh` says why, and changes nothing. No administrator left? It prints the `flask raven create-admin` command that adds one ([details](docs/details.md#login-problems)) |
-| An update went wrong | Restore from the backup in `~/backups/update-<time>/` ([how](docs/details.md#rolling-back)) |
+| Federation Hub is missing, or Raven isn't connected to it | `./install-fedhub.sh` (`--check` only reports) |
+| Federation Hub stays down after a crash | `./install-fedhub.sh --repair-unit` ([details](docs/details.md#if-the-hub-stays-down-after-a-crash)) |
+| An update went wrong | Restore from `~/backups/update-<time>/` ([how](docs/details.md#rolling-back)) |
 
 Still stuck? Ask in [Discord](https://discord.gg/CxwzMQChP3).
 
 ## More
 
 [Updater details](docs/details.md) has everything else: each update step,
-settings, Docker, the full Federation Hub guide, rolling back and the
+every setting, Docker, the full Federation Hub guide, rolling back and the
 tests.
+
+- **Install Raven**: [c4raven-server-setup](https://github.com/C4-Raven/c4raven-server-setup)
+- **Federation Hub offline bundles**: [federation-hub-setup](https://github.com/C4-Raven/federation-hub-setup)
+- **What changed in each release**: [CHANGELOG](https://github.com/C4-Raven/c4raven-server-setup/blob/master/docs/CHANGELOG.md)
 
 ## Community and support
 
+- **Docs and user guide**: [c4-raven.github.io](https://c4-raven.github.io)
 - **Discord**: questions, help and release news: [discord.gg/CxwzMQChP3](https://discord.gg/CxwzMQChP3)
 - **Website**: [c4raven.net](https://c4raven.net)
 - **Instagram**: [@c4ravenofficial](https://www.instagram.com/c4ravenofficial/)
 - **Email**: [support@c4raven.net](mailto:support@c4raven.net)
+- **Security issues**: please email rather than posting in Discord, so a fix
+  can ship before the details are public
