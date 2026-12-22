@@ -30,8 +30,9 @@
 
 # C4 Raven updater
 
-Brings an existing [C4 Raven](https://github.com/C4-Raven/c4raven-server-setup)
-TAK server up to the latest
+[C4 Raven](https://github.com/C4-Raven/c4raven-server-setup) is a free,
+open-source, self-hosted TAK server for ATAK, iTAK, WinTAK and TAKX. This
+updater brings an existing Raven server on Ubuntu or Rocky Linux up to the latest
 [c4raven-server](https://github.com/C4-Raven/c4raven-server) and
 [C4 Raven UI](https://github.com/C4-Raven/c4raven-ui), without losing your
 data. It also holds the scripts that repair a broken install and add
