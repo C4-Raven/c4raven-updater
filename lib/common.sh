@@ -1133,6 +1133,7 @@ meshtastic_firewall_off() {
   fi
   [ "$shut" = 1 ] || return 0
   left=$(as_root grep -vxF "$p" "$rec" || true)
+  # shellcheck disable=SC2016  # $1 is for the inner sh
   printf '%s' "${left:+$left$'\n'}" | as_root sh -c 'cat > "$1"' sh "$rec" || warn "could not update $rec"
   return 0
 }
