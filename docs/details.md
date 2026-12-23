@@ -5,6 +5,9 @@ else: exactly what `update.sh` does and never does, every setting, the
 Federation Hub installer in full, repairing a half-done install, login
 problems, rolling back and the tests.
 
+CROW is the free, open-source TAK server by C4 Raven. Commands, file names, services and
+some screens still say `raven` or **Raven**: that is the same software.
+
 ## What this does
 
 `./update.sh` brings an existing install fully up to date and is safe to
@@ -20,7 +23,7 @@ re-run (a second run changes nothing):
 3. **Frontend**: fast-forwards `c4raven-ui`, and if that commit isn't the
    one already deployed, builds it (`corepack yarn install --immutable &&
    corepack yarn build`) and deploys it.
-4. **Database**: stops the Raven services, runs `flask db upgrade` to the
+4. **Database**: stops the CROW services, runs `flask db upgrade` to the
    newest migration, then checks that the database revision equals the
    code's head.
 5. **config.yml** is left alone (apart from switching Meshtastic off, step
@@ -47,7 +50,7 @@ re-run (a second run changes nothing):
      The same patcher applies its other fixes too, such as not logging
      `/oauth` requests.
    - the MediaMTX TLS front ends (8322 and 1936) get `proxy_bind 127.0.0.2`,
-     so video pushed through them is never taken for Raven's own local
+     so video pushed through them is never taken for CROW's own local
      publishers, which need no password.
    - the WHEP follow-up location matches stream paths with slashes.
 
@@ -68,7 +71,7 @@ re-run (a second run changes nothing):
      nginx rejects it. Only a file that proxies to `127.0.0.1:1883` is
      touched. `SKIP_NGINX=1` leaves nginx alone.
    - 8883/tcp closed in firewalld or ufw, but only if the installers' record
-     of the ports Raven opened (`/var/lib/c4raven-server/firewall-opened`)
+     of the ports CROW opened (`/var/lib/c4raven-server/firewall-opened`)
      lists it. A rule you added yourself stays, and `RAVEN_OPEN_FIREWALL=false`
      in `setup.conf` leaves the firewall alone.
 8. **Restart and check**: restarts the services, waits for
@@ -123,16 +126,16 @@ streaming connections), add `RAVEN_CONNECTION_PROFILE_REQUIRE_AUTH: false` to
 
 ## What this never does
 
-- Never drops, recreates, or truncates the database. The only database
-  changes come from the app's own Alembic migrations.
-- Never deletes anything in your data directory. Never touches `logs/`
-  apart from making the log files readable by the service user.
-- Never edits `config.yml` (finish-install.sh only fills in a missing
-  database URI) and never replaces an nginx site file wholesale. It only makes
-  the targeted in-place fixes listed above.
-- Never merges or rebases over local work in either source checkout. If
-  either has commits or changes that aren't on `origin/main`, it stops and
-  says so.
+- Never drops, recreates, or truncates the database. The only database changes
+  come from the app's own Alembic migrations.
+- Never deletes anything in your data directory. Never touches `logs/` apart
+  from making the log files readable by the service user.
+- Never edits `config.yml`, apart from switching Meshtastic off as above
+  (finish-install.sh only fills in a missing database URI), and never replaces
+  an nginx site file wholesale. It only makes the targeted in-place fixes
+  listed above.
+- Never merges or rebases over local work in either source checkout. If either
+  has commits or changes that aren't on `origin/main`, it stops and says so.
 
 ## Usage
 
@@ -218,8 +221,8 @@ RAVEN_HOME=/crw/raven ./update.sh
 
 ## Federation Hub
 
-TAK Federation Hub connects this Raven server to other TAK servers.
-`./install-fedhub.sh` installs it and connects Raven to it. `install.sh`,
+TAK Federation Hub connects this CROW server to other TAK servers.
+`./install-fedhub.sh` installs it and connects CROW to it. `install.sh`,
 `update.sh` and `finish-install.sh` all run it for you when Federation Hub
 is missing. You can also run it on its own at any time.
 
@@ -235,7 +238,7 @@ from your TAK.gov account:
 | the Federation Hub Docker release, a `.zip` with `fed`, `hub` and `docker` in its name | Ubuntu / Debian, or Rocky / Alma / RHEL 9 |
 | `takserver-fed-hub_<version>_all.zip`, TAK.gov's zip around the package | Ubuntu / Debian: the installer takes the `.deb` out of it (a zip around the `.rpm` works the same way on Rocky) |
 
-Copy it to the Raven server, into `~/Downloads` of the user you will run
+Copy it to the CROW server, into `~/Downloads` of the user you will run
 the installer as (a subfolder is fine). It is then found without you
 typing the path.
 
@@ -346,9 +349,9 @@ At most three, and only the first time:
 | `Host name or IP clients and Raven will use for Federation Hub [192.0.2.10]` (this server's address) | See below. |
 
 **The host question.** The hub's server certificate is issued for exactly
-one name. Raven and every partner TAK server must connect using that exact
+one name. CROW and every partner TAK server must connect using that exact
 name, or the connection fails its certificate check. It is only asked when
-Raven was installed without a domain name; otherwise the domain is used.
+CROW was installed without a domain name; otherwise the domain is used.
 
 - **Partners only on your own network, or no domain name:** press Enter to
   accept the address shown, which is this server's LAN IP. Make sure that
@@ -371,14 +374,14 @@ Every step checks first and only does what is missing:
 - Federation Hub itself, from the `.deb` or `.rpm` (a systemd service) or the Docker
   release (two containers)
 - its CA and certificates: the server certificate for your host, an admin
-  certificate, and the certificate Raven connects with
+  certificate, and the certificate CROW connects with
 - the hub's own CA added to the active federation policy (without this the
-  hub refuses Raven's connection)
+  hub refuses CROW's connection)
 - firewall ports 9100-9102/tcp, if ufw or firewalld is on. Only for a new
   hub: if you close them later, later runs leave them closed and say so
   (`RAVEN_FIREWALL_REOPEN=1 ./install-fedhub.sh` opens them again). The
-  ports Raven opened are listed in `/var/lib/c4raven-server/firewall-opened`.
-- Raven's side: the `RAVEN_FEDHUB_*` settings in `config.yml`, a copy of
+  ports CROW opened are listed in `/var/lib/c4raven-server/firewall-opened`.
+- CROW's side: the `RAVEN_FEDHUB_*` settings in `config.yml`, a copy of
   the certificates in the data directory, and `fedhub_bridge.service`
 
 ### 5. When it finishes
@@ -405,19 +408,19 @@ Federation Hub > Users routing and tick the users each partner server gets.
 
 - **Admin console:** import `fedhub-admin.p12` into your browser's
   certificates (its password is the `PASS=` line in the passwords file:
-  `sudo cat` the path shown), then open `https://HOST:9100`. Raven admins
-  can also download the `.p12` and its password from Raven's Federation
+  `sudo cat` the path shown), then open `https://HOST:9100`. CROW admins
+  can also download the `.p12` and its password from CROW's Federation
   Hub page, after a 2FA check.
-- **Route users.** Since Raven 2.5.27 nothing is shared with a partner
+- **Route users.** Since CROW 2.5.27 nothing is shared with a partner
   until you route users to it: open **Federation Hub** > **Users routing**,
   tick local users and click **Add selected** on the partner's card. The
   old `Fed group` no longer federates.
-- To federate with another Raven, or a TAK Server that runs its own TAK
-  Federation Hub, open Raven's
+- To federate with another CROW server, or a TAK Server that runs its own TAK
+  Federation Hub, open CROW's
   **Federation Hub** page and click **Connect a server**: it walks you
   through swapping certificates and sets up the hub policy for you. For a
   TAK Server, see
-  [Connect Raven to a TAK Server](https://github.com/C4-Raven/c4raven-server-setup/blob/master/docs/federation-tak-server.md).
+  [Connect CROW to a TAK Server](https://github.com/C4-Raven/c4raven-server-setup/blob/master/docs/federation-tak-server.md).
 
 If the summary says **"Raven is NOT fully connected"**, it lists what is
 wrong. Fix that, or just run `./install-fedhub.sh` again: it is safe to
@@ -429,11 +432,11 @@ re-run.
 ./install-fedhub.sh --check
 ```
 
-This changes nothing. Exit code 0 means installed and connected to Raven,
-3 not installed, and 4 installed but Raven not connected (the output says
+This changes nothing. Exit code 0 means installed and connected to CROW,
+3 not installed, and 4 installed but CROW not connected (the output says
 why). `update.sh` and `finish-install.sh` run the same check at the end:
 they offer to install a missing hub when run from a terminal, and
-reconnect Raven when needed. On the `legacy` layout they only report.
+reconnect CROW when needed. On the `legacy` layout they only report.
 
 ### If the hub stays down after a crash
 

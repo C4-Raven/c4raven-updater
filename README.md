@@ -6,14 +6,23 @@
   </picture>
 </p>
 
-<h3 align="center">Update and repair your C4 Raven server in one command</h3>
+# CROW updater: update and repair your TAK server
+
+**CROW is the free, open-source, self-hosted TAK server by C4 Raven**, for ATAK,
+iTAK, WinTAK and TAKX. This repo updates a CROW server you already have, on
+Ubuntu or Rocky Linux, and repairs one that is broken. No server yet?
+[Install CROW](https://github.com/C4-Raven/c4raven-server-setup#install) first
+([install guide](https://c4-raven.github.io/install.html)).
+
+The commands, file names, services and some screens still say `raven` or
+**Raven**. That is the same software: CROW.
 
 <p align="center">
   <a href="https://c4-raven.github.io"><img src="https://img.shields.io/badge/docs-c4--raven.github.io-1f2937?style=flat-square" alt="Docs"></a>
   <a href="https://discord.gg/CxwzMQChP3"><img src="https://img.shields.io/badge/Discord-join%20the%20chat-5865F2?style=flat-square&logo=discord&logoColor=white" alt="Discord"></a>
   <img src="https://img.shields.io/badge/Ubuntu-24.04%20%7C%2025.10%20%7C%2026.04-E95420?style=flat-square&logo=ubuntu&logoColor=white" alt="Ubuntu 24.04 | 25.10 | 26.04">
   <img src="https://img.shields.io/badge/Rocky%20Linux-9-10B981?style=flat-square&logo=rockylinux&logoColor=white" alt="Rocky Linux 9">
-  <img src="https://img.shields.io/badge/Raven-2.5.29-0b5394?style=flat-square" alt="Raven 2.5.29">
+  <img src="https://img.shields.io/badge/CROW-2.5.29-0b5394?style=flat-square" alt="CROW 2.5.29">
 </p>
 
 <p align="center">
@@ -28,25 +37,21 @@
 
 ---
 
-# C4 Raven updater
-
-[C4 Raven](https://github.com/C4-Raven/c4raven-server-setup) is a free,
-open-source, self-hosted TAK server for ATAK, iTAK, WinTAK and TAKX. This
-updater brings an existing Raven server on Ubuntu or Rocky Linux up to the latest
-[c4raven-server](https://github.com/C4-Raven/c4raven-server) and
-[C4 Raven UI](https://github.com/C4-Raven/c4raven-ui), without losing your
+The updater brings your server up to the latest
+[server](https://github.com/C4-Raven/c4raven-server) and
+[web console](https://github.com/C4-Raven/c4raven-ui), without losing your
 data. It also holds the scripts that repair a broken install and add
 Federation Hub. Every update backs up first, and every script is safe to
 run again.
 
-Raven's installer already put a copy on your server. You don't need to
+CROW's installer already put a copy on your server. You don't need to
 install anything.
 
 ## Update
 
 As your normal sudo user (not `root`, not `raven`):
 
-| Raven installed with | Run |
+| CROW installed with | Run |
 | --- | --- |
 | `install.sh` or the `.deb` (Ubuntu) | `cd ~/c4raven-updater && git pull --ff-only && ./update.sh` |
 | The Rocky / RHEL 9 downloads | `c4raven-update` |
@@ -58,7 +63,7 @@ No `~/c4raven-updater` yet? Get it first:
 git clone https://github.com/C4-Raven/c4raven-updater.git ~/c4raven-updater
 ```
 
-On Rocky, running the Raven install command again also works: it installs
+On Rocky, running the CROW install command again also works: it installs
 a newer release when there is one, and otherwise runs `c4raven-update`.
 `c4raven-update` offers to update itself first when GitHub has a newer
 copy.
@@ -76,13 +81,13 @@ It works out which kind of install you have by itself (`install.sh`,
 3. **Migrates the database** to the new version and checks it got there.
 4. **Applies the current nginx security fixes** to your existing site
    files, tests them with `nginx -t`, and puts them back if the test fails.
-5. **Switches Meshtastic off** (removed in Raven 2.5.29) on a server that
+5. **Switches Meshtastic off** (removed in CROW 2.5.29) on a server that
    had it: the setting, RabbitMQ's MQTT plugin, the nginx MQTTS stream and
-   the 8883 firewall rule Raven opened. Each part is backed up first.
+   the 8883 firewall rule CROW opened. Each part is backed up first.
 6. **Restarts the services**, waits until the server answers, and prints a
    summary of what changed.
 7. **Checks Federation Hub**, offers to install it when it is missing, and
-   reconnects Raven to it when needed.
+   reconnects CROW to it when needed.
 
 It never drops the database, never deletes your data, and never merges
 over local changes in the source folders. Network steps are retried, and
@@ -113,8 +118,8 @@ On the Rocky downloads, run
 
 Federation Hub 5.8 and 5.9 both work: it installs the Java each one needs
 (17 or 25), MongoDB 8 (or 4.4 on a CPU without AVX), the hub's own CA and
-certificates, its service, the firewall ports and Raven's connection to it.
-It asks at most three questions. Then open Raven's **Federation Hub** page,
+certificates, its service, the firewall ports and CROW's connection to it.
+It asks at most three questions. Then open CROW's **Federation Hub** page,
 click **Connect a server**, and route users to the partner on the
 **Users routing** tab: nothing is shared until you do.
 
@@ -128,7 +133,7 @@ No internet? Use the
 | --- | --- |
 | The install stopped partway (`Unit raven.service not found`, can't log in) | `./finish-install.sh` repairs only what is missing ([details](docs/details.md#finishing-a-half-done-install)) |
 | The web UI won't log in | `./diagnose-login.sh` says why, and changes nothing. No administrator left? It prints the `flask raven create-admin` command that adds one ([details](docs/details.md#login-problems)) |
-| Federation Hub is missing, or Raven isn't connected to it | `./install-fedhub.sh` (`--check` only reports) |
+| Federation Hub is missing, or CROW isn't connected to it | `./install-fedhub.sh` (`--check` only reports) |
 | Federation Hub stays down after a crash | `./install-fedhub.sh --repair-unit` ([details](docs/details.md#if-the-hub-stays-down-after-a-crash)) |
 | An update went wrong | Restore from `~/backups/update-<time>/` ([how](docs/details.md#rolling-back)) |
 
@@ -140,7 +145,7 @@ Still stuck? Ask in [Discord](https://discord.gg/CxwzMQChP3).
 every setting, Docker, the full Federation Hub guide, rolling back and the
 tests.
 
-- **Install Raven**: [c4raven-server-setup](https://github.com/C4-Raven/c4raven-server-setup)
+- **Install CROW**: [c4raven-server-setup](https://github.com/C4-Raven/c4raven-server-setup)
 - **Federation Hub offline bundles**: [federation-hub-setup](https://github.com/C4-Raven/federation-hub-setup)
 - **What changed in each release**: [CHANGELOG](https://github.com/C4-Raven/c4raven-server-setup/blob/master/docs/CHANGELOG.md)
 
@@ -154,7 +159,7 @@ tests.
 - **Security issues**: please email rather than posting in Discord, so a fix
   can ship before the details are public
 
-## About Raven
+## About CROW
 
 Raven began as a fork of [OpenTAKServer](https://github.com/brian7704/OpenTAKServer)
 and [OpenTAKServer-UI](https://github.com/brian7704/OpenTAKServer-UI)
