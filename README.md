@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-# CROW updater: update and repair your TAK server
+# CROW updater: update and repair your self-hosted TAK server
 
 **CROW is the free, open-source, self-hosted TAK server by C4 Raven**, for ATAK,
 iTAK, WinTAK and TAKX. This repo updates a CROW server you already have, on
