@@ -12,7 +12,8 @@
 iTAK, WinTAK and TAKX. This repo updates a CROW server you already have, on
 Ubuntu or Rocky Linux, and repairs one that is broken. No server yet?
 [Install CROW](https://github.com/C4-Raven/c4raven-server-setup#install) first
-([install guide](https://c4-raven.github.io/install.html)).
+(full guide with pictures:
+[How to self-host a TAK server](https://c4-raven.github.io/self-host-tak-server.html)).
 
 The commands, file names, services and some screens still say `raven` or
 **Raven**. That is the same software: CROW.
